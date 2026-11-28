@@ -1,0 +1,413 @@
+package cli
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/loop-docker/internal/share"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/moby/sys/user"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+)
+
+//go:embed container.sh
+var containerScript string
+
+func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
+	var tty terminal
+	if o.tty {
+		tty = hostTerminal(cmd.Stdin, cmd.Stdout, o.interactive)
+		if o.interactive && tty == nil {
+			return errors.New("interactive TTY mode requires terminal input; use -i for piped input")
+		}
+	}
+	state, err := stateDir()
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(state, 0700); err != nil {
+		return err
+	}
+	// Keep the Ethernet link draining while the guest streams close on cancellation.
+	// Their final TCP packets still pass through the virtual switch.
+	netw, err := unkernel.NewNetwork(context.WithoutCancel(ctx))
+	if err != nil {
+		return err
+	}
+	defer netw.Close()
+	for _, port := range o.ports {
+		if err = netw.Publish(port.protocol, port.address, port.guest); err != nil {
+			return err
+		}
+	}
+	img, err := cmd.resolveRunImage(ctx, state, o)
+	if err != nil {
+		return fmt.Errorf("resolve %s for %s: %w", o.image, o.platform.String(), err)
+	}
+	config, err := img.ConfigFile()
+	if err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(state, ".run-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	archive, err := flatRootfs(state, img)
+	if err != nil {
+		return err
+	}
+	spec, err := containerSpec(config.Config, o, archive)
+	if err != nil {
+		return err
+	}
+	var disks guestDisks
+	defer disks.close()
+	kernel, err := disks.boot()
+	if err != nil {
+		return err
+	}
+	disk := filepath.Join(tmp, "data.img")
+	if err = prepareCacheDisk(disk, tmp, kernel); err != nil {
+		return err
+	}
+	if err = disks.open(disk, false, 0); err != nil {
+		return err
+	}
+	if err = disks.open(archive, true, 0); err != nil {
+		return err
+	}
+	// Keep output configured until both guest streams have drained, even if
+	// stdin finishes first.
+	if o.tty {
+		restore, err := enableTerminalOutput(cmd.Stdout)
+		if err != nil {
+			return fmt.Errorf("set terminal output mode: %w", err)
+		}
+		defer restore()
+	}
+	serviceCtx, stop := context.WithCancelCause(ctx)
+	services := guestServices{ctx: serviceCtx, cancel: stop, network: netw}
+	defer func() { stop(nil); services.close() }()
+	files := initFiles()
+	files["loop-job"] = []byte("exec /bin/bash /run/kw-lower/loop-container\n")
+	var setup strings.Builder
+	status, err := services.attachOutput(cmd.Stdout, cmd.Stderr, &setup)
+	if err != nil {
+		return err
+	}
+	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
+		return err
+	}
+	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
+		return err
+	}
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	files["loop-spec"] = data
+	files["loop-container"] = []byte("set -eu\narch=" + o.platform.Architecture + "\n" + setup.String() + containerScript)
+	log, err := os.Create(filepath.Join(tmp, "boot.log"))
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	err = unkernel.Run(serviceCtx, unkernel.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, InitFiles: files})
+	if cause := context.Cause(serviceCtx); cause != nil {
+		return cause
+	}
+	stop(nil)
+	if err == nil {
+		err = <-status
+		var exit ExitStatus
+		if err == nil || errors.As(err, &exit) {
+			return err
+		}
+	}
+	info, e := log.Stat()
+	if e == nil {
+		buf := make([]byte, min(info.Size(), 8192))
+		log.ReadAt(buf, info.Size()-int64(len(buf)))
+		fmt.Fprint(cmd.Stderr, string(buf))
+	}
+	return fmt.Errorf("container guest stopped before reporting its exit status: %v", err)
+}
+
+func containerEnv(image, overrides []string, tty bool) []string {
+	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+	if tty {
+		env = append(env, "TERM=xterm")
+	}
+	env = append(env, image...)
+	env = append(env, overrides...)
+
+	// The last occurrence wins. A bare name removes an earlier assignment.
+	last := make(map[string]int, len(env))
+	for i, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		last[key] = i
+	}
+	result := env[:0]
+	for i, entry := range env {
+		key, _, assigned := strings.Cut(entry, "=")
+		if assigned && last[key] == i {
+			result = append(result, entry)
+		}
+	}
+	return result
+}
+
+func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, error) {
+	cmd := c.Cmd
+	if o.entrypoint != nil {
+		c.Entrypoint = nil
+		if *o.entrypoint != "" {
+			c.Entrypoint = []string{*o.entrypoint}
+		}
+		cmd = nil
+	}
+	if len(o.command) > 0 {
+		cmd = o.command
+	}
+	args := append(append([]string{}, c.Entrypoint...), cmd...)
+	if len(args) == 0 {
+		return nil, errors.New("image has no default command, supply a command after the image name")
+	}
+	working := c.WorkingDir
+	if o.workdir != "" {
+		working = path.Clean(o.workdir)
+	}
+	if working == "" {
+		working = "/"
+	}
+	if o.user != "" {
+		c.User = o.user
+	}
+	var id specs.User
+	if c.User != "" {
+		f, err := os.Open(archive)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		account := map[string][]byte{}
+		tr := tar.NewReader(f)
+		for len(account) < 2 {
+			h, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			name := path.Clean(h.Name)
+			if (name == "etc/passwd" || name == "etc/group") && h.Typeflag == tar.TypeReg {
+				if h.Size > 16<<20 {
+					return nil, fmt.Errorf("image %s is too large", h.Name)
+				}
+				account[name], err = io.ReadAll(tr)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		u, err := user.GetExecUser(c.User, nil, bytes.NewReader(account["etc/passwd"]), bytes.NewReader(account["etc/group"]))
+		if err != nil {
+			return nil, fmt.Errorf("image user %q: %w", c.User, err)
+		}
+		id.UID, id.GID = uint32(u.Uid), uint32(u.Gid)
+		for _, g := range u.Sgids {
+			id.AdditionalGids = append(id.AdditionalGids, uint32(g))
+		}
+	}
+	caps := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_MKNOD", "CAP_AUDIT_WRITE", "CAP_SETFCAP"}
+	capabilities := &specs.LinuxCapabilities{Bounding: caps}
+	if id.UID == 0 {
+		capabilities.Effective = caps
+		capabilities.Permitted = caps
+	}
+	return &specs.Spec{
+		Version:  specs.Version,
+		Root:     &specs.Root{Path: "rootfs"},
+		Hostname: "loop",
+		Process: &specs.Process{
+			Args: args, Env: containerEnv(c.Env, o.env, o.tty), Cwd: working, User: id,
+			Capabilities:    capabilities,
+			NoNewPrivileges: true,
+		},
+		Mounts: []specs.Mount{
+			{Destination: "/proc", Type: "proc", Source: "proc", Options: []string{"nosuid", "noexec", "nodev"}},
+			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "mode=755"}},
+			{Destination: "/dev/pts", Type: "devpts", Source: "devpts", Options: []string{"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"}},
+			{Destination: "/dev/shm", Type: "tmpfs", Source: "shm", Options: []string{"nosuid", "noexec", "nodev", "mode=1777"}},
+			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
+			{Destination: "/etc/resolv.conf", Type: "bind", Source: "/etc/resolv.conf", Options: []string{"bind", "ro"}},
+			{Destination: "/etc/hosts", Type: "bind", Source: "/etc/hosts", Options: []string{"bind", "ro"}},
+		},
+		Linux: &specs.Linux{
+			Namespaces:    []specs.LinuxNamespace{{Type: specs.MountNamespace}, {Type: specs.UTSNamespace}, {Type: specs.IPCNamespace}, {Type: specs.PIDNamespace}},
+			MaskedPaths:   []string{"/proc/kcore", "/proc/keys", "/proc/timer_list"},
+			ReadonlyPaths: []string{"/proc/sys", "/proc/sysrq-trigger"},
+		},
+	}, nil
+}
+
+type guestServices struct {
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	network *unkernel.Network
+	pending []<-chan error
+	shares  []*share.Share
+}
+
+func (s *guestServices) close() {
+	for _, done := range s.pending {
+		<-done
+	}
+	for _, share := range s.shares {
+		share.Close()
+	}
+}
+
+// Each gateway listener accepts once, during guest setup, before crun starts.
+func (s *guestServices) start(serve func(net.Conn) error) (string, <-chan error, error) {
+	ln, err := s.network.Listen(0)
+	if err != nil {
+		return "", nil, err
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		return "", nil, err
+	}
+	done := make(chan error, 1)
+	s.pending = append(s.pending, done)
+	go func() {
+		defer close(done)
+		unhook := context.AfterFunc(s.ctx, func() { ln.Close() })
+		c, err := ln.Accept()
+		ln.Close()
+		unhook()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.Close()
+		unhook = context.AfterFunc(s.ctx, func() { c.Close() })
+		defer unhook()
+		done <- serve(c)
+	}()
+	return port, done, nil
+}
+
+func (services *guestServices) mountVolumes(state string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+	for i, v := range volumes {
+		source := v.source
+		if v.named {
+			source = filepath.Join(state, "volumes", source)
+		}
+		if _, err := os.Stat(source); os.IsNotExist(err) {
+			if err := os.MkdirAll(source, 0755); err != nil {
+				return err
+			}
+		}
+		s, err := share.Open(source, v.readonly)
+		if err != nil {
+			return err
+		}
+		services.shares = append(services.shares, s)
+		port, _, err := services.start(s.Serve)
+		if err != nil {
+			return err
+		}
+		dir := fmt.Sprintf("/run/loop-volume-%d", i)
+		opts := "trans=tcp,version=9p2000.L,cache=none,noxattr,access=client,msize=65536,port=" + port
+		mode := "rw"
+		if v.readonly {
+			mode = "ro"
+		}
+		fmt.Fprintf(setup, "mkdir -p %s\nmount -t 9p -o %s,%s %s %s\n", dir, opts, mode, unkernel.GatewayIP, dir)
+		if s.FileMount() {
+			dir += "/file"
+		}
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: v.target, Type: "bind", Source: dir, Options: []string{"rbind", "nosuid", "nodev", mode}})
+	}
+	// A parent mount must be installed before a child mount.
+	sort.SliceStable(spec.Mounts, func(i, j int) bool {
+		return strings.Count(path.Clean(spec.Mounts[i].Destination), "/") < strings.Count(path.Clean(spec.Mounts[j].Destination), "/")
+	})
+	return nil
+}
+
+type sharedWriter struct {
+	mu  sync.Mutex
+	dst io.Writer
+}
+
+func (w *sharedWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dst.Write(data)
+}
+
+// The guest waits for an acknowledgement before powering down. This keeps
+// the network alive until the last bytes of both output streams reach the host.
+func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Builder) (<-chan error, error) {
+	// As with os/exec, a caller can collect both streams in one bytes.Buffer.
+	if reflect.ValueOf(stdout).Comparable() && stdout == stderr {
+		stdout = &sharedWriter{dst: stdout}
+		stderr = stdout
+	}
+	var outputDone []<-chan error
+	for i, w := range []io.Writer{stdout, stderr} {
+		port, done, err := s.start(func(c net.Conn) error { _, err := io.Copy(w, c); return err })
+		if err != nil {
+			return nil, err
+		}
+		outputDone = append(outputDone, done)
+		fmt.Fprintf(setup, "exec %d<>/dev/tcp/%s/%s\n", 3+i, unkernel.GatewayIP, port)
+	}
+
+	port, status, err := s.start(func(c net.Conn) error {
+		var code int
+		if _, err := fmt.Fscanf(c, "EXIT %d\n", &code); err != nil {
+			return err
+		}
+		if code < 0 || code > 255 {
+			return fmt.Errorf("invalid guest exit status %d", code)
+		}
+		for _, done := range outputDone {
+			if err := <-done; err != nil {
+				return err
+			}
+		}
+		if _, err := io.WriteString(c, "OK\n"); err != nil {
+			return err
+		}
+		if code != 0 {
+			return ExitStatus(code)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(setup, "exec 5<>/dev/tcp/%s/%s\n", unkernel.GatewayIP, port)
+	return status, nil
+}

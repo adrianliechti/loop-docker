@@ -1,0 +1,17 @@
+version: '3'
+
+tasks:
+  unkernel:download:
+    desc: Update go-unkernel, then rebuild the CLI
+    cmds:
+      - go get github.com/adrianliechti/go-unkernel@latest
+      - go build .
+
+  guest:build:
+    desc: Rebuild the embedded guest image, by default in a loop-docker container
+    vars:
+      ENGINE: '{{.ENGINE | default "go run ."}}'
+    cmds:
+      - '{{.ENGINE}} run --rm --platform linux/arm64 -v "{{.TASKFILE_DIR}}/internal/guest:/src:ro" -v "{{.TASKFILE_DIR}}/cli/assets:/out" debian:trixie-slim sh /src/build.sh'
+      - go test ./cli -run '^TestEmbeddedGuestImage$'
+      - go build .

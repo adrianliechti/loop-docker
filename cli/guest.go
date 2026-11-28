@@ -1,0 +1,337 @@
+package cli
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/adrianliechti/go-unkernel"
+	"github.com/moby/patternmatcher"
+	"github.com/moby/patternmatcher/ignorefile"
+)
+
+//go:embed worker.sh
+var workerScript string
+
+//go:embed guest-init.sh
+var guestInit []byte
+
+func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error {
+	state := filepath.Dir(j.Disk)
+	tmp, err := os.MkdirTemp(state, ".guest-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	var disks guestDisks
+	defer disks.close()
+	kernel, err := disks.boot()
+	if err != nil {
+		return err
+	}
+	cfg := unkernel.Config{Kernel: kernel, Console: cmd.Stderr}
+	if j.Build != nil {
+		if err = prepareCacheDisk(j.Disk, tmp, kernel); err != nil {
+			return err
+		}
+	}
+	if err = disks.open(j.Disk, false, 0); err != nil {
+		return err
+	}
+	input := filepath.Join(tmp, "input.tar")
+	f, err := os.Create(input)
+	if err != nil {
+		return err
+	}
+	if j.Build != nil {
+		err = writeContext(ctx, j, f, tmp)
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	if err = disks.open(input, true, 0); err != nil {
+		return err
+	}
+	result := filepath.Join(tmp, "result.tar")
+	if err = os.WriteFile(result, nil, 0600); err != nil {
+		return err
+	}
+	if err = disks.open(result, false, 64<<30); err != nil {
+		return err
+	}
+	cfg.InitFiles = initFiles()
+	if j.Build != nil {
+		args := append([]string{"/bin/sh", "/run/kw-lower/loop-worker"}, j.Build...)
+		quoted := make([]string, len(args))
+		for i, arg := range args {
+			quoted[i] = shQuote(arg)
+		}
+		cfg.InitFiles["loop-worker"] = []byte(workerScript)
+		cfg.InitFiles["loop-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
+	} else {
+		cfg.InitFiles["loop-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/wdd\n")
+	}
+	if j.Dockerfile != nil {
+		cfg.InitFiles["loop-Dockerfile"] = j.Dockerfile
+	}
+	if j.Ignore != nil {
+		cfg.InitFiles["loop-ignore"] = *j.Ignore
+	}
+	cfg.Disks = disks
+	cfg.Network, err = unkernel.NewNetwork(context.WithoutCancel(ctx))
+	if err != nil {
+		return err
+	}
+	defer cfg.Network.Close()
+	if j.Build != nil {
+		closeAuth, err := attachBuildAuth(ctx, cfg.Network, cfg.InitFiles)
+		if err != nil {
+			return err
+		}
+		defer closeAuth()
+	}
+	fmt.Fprintln(cmd.Stderr, "Starting unkernel builder…")
+	if err = unkernel.Run(ctx, cfg); err != nil {
+		return err
+	}
+	out := disks[3].File
+	if j.Build == nil {
+		_, err = io.Copy(stdout, out)
+		return err
+	}
+	return extractResult(out, j.Result)
+}
+
+func prepareCacheDisk(path, tmp string, kernel []byte) error {
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		return err
+	}
+	template, err := unkernel.Section(kernel, "unkernel.datadisk")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(tmp, "disk-")
+	if err != nil {
+		return err
+	}
+	err = sizeSparseDisk(f, 64<<30)
+	if err == nil {
+		err = unkernel.Seed(f, template)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+func writeContext(ctx context.Context, j job, dst io.Writer, work string) error {
+	root, err := filepath.EvalSymlinks(j.ContextDir)
+	if err != nil {
+		return err
+	}
+	// Use Docker's parser. BuildKit also applies these rules in the guest.
+	ignore := j.Ignore
+	if ignore == nil {
+		for _, name := range []string{"Dockerfile.dockerignore", ".dockerignore"} {
+			if name == "Dockerfile.dockerignore" && j.Dockerfile != nil {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(root, name))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			ignore = &data
+			break
+		}
+	}
+	var patterns []string
+	if ignore != nil {
+		patterns, err = ignorefile.ReadAll(bytes.NewReader(*ignore))
+		if err != nil {
+			return err
+		}
+	}
+	matcher, err := patternmatcher.New(patterns)
+	if err != nil {
+		return err
+	}
+	tw := tar.NewWriter(dst)
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		// An explicitly configured state directory can itself be inside CONTEXT.
+		if d.IsDir() && (path == work || path == j.Result || path == filepath.Dir(j.Disk)) {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel != "Dockerfile" && rel != ".dockerignore" && rel != "Dockerfile.dockerignore" {
+			excluded, err := matcher.MatchesOrParentMatches(rel)
+			if err != nil {
+				return err
+			}
+			if excluded {
+				if d.IsDir() && !matcher.Exclusions() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSocket != 0 {
+			return nil
+		}
+		target := ""
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err = os.Readlink(path)
+			if err != nil {
+				return err
+			}
+		}
+		h, err := tar.FileInfoHeader(info, target)
+		if err != nil {
+			return err
+		}
+		h.Name = filepath.ToSlash(rel)
+		if err = tw.WriteHeader(h); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.CopyN(tw, f, info.Size())
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return tw.Close()
+}
+
+func extractResult(r io.Reader, dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tr := tar.NewReader(r)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		name := filepath.FromSlash(strings.TrimPrefix(h.Name, "./"))
+		if name == "" || name == "." {
+			continue
+		}
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("invalid OCI export path %q", name)
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err = root.MkdirAll(name, 0700); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err = root.MkdirAll(filepath.Dir(name), 0700); err != nil {
+				return err
+			}
+			f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, tr)
+			if e := f.Close(); err == nil {
+				err = e
+			}
+			if err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("invalid OCI export entry %q", name)
+		}
+	}
+}
+
+type guestDisks []unkernel.Disk
+
+func (disks *guestDisks) close() {
+	for _, d := range *disks {
+		if d.File != nil {
+			d.File.Close()
+		}
+	}
+}
+func (disks *guestDisks) open(path string, readonly bool, capacity int64) error {
+	flag := os.O_RDONLY
+	if !readonly {
+		flag = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flag, 0600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if capacity == 0 {
+		capacity = max(512, (info.Size()+511)&^511)
+	}
+	// A guest flush does not wait for the drive to empty its cache, which
+	// takes milliseconds on macOS. After a power failure the file systems
+	// are still consistent, but the newest writes may be missing.
+	*disks = append(*disks, unkernel.Disk{File: f, Size: capacity, ReadOnly: readonly, Sync: unkernel.SyncOrdered})
+	return nil
+}
+
+func initFiles() map[string][]byte {
+	return map[string][]byte{
+		"kw/layer/usr/local/sbin/":        nil,
+		"kw/layer/usr/local/sbin/kw-init": guestInit,
+		// An invalid distro normally boots an interactive rescue shell. End a
+		// headless build with a diagnostic instead of waiting for console input.
+		"etc/inittab": []byte("::sysinit:/bin/sh /loop-rescue\n"),
+		"loop-rescue": []byte("echo 'Failed to mount the unkernel guest distro' >&2\n[ ! -f /run/kw-overlay.msg ] || /bin/busybox cat /run/kw-overlay.msg >&2\nexec /bin/busybox halt -f\n"),
+	}
+}
