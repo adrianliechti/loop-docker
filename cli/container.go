@@ -2,7 +2,9 @@ package cli
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -15,11 +17,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/adrianliechti/go-unkernel"
-	"github.com/adrianliechti/loop-docker/internal/share"
+	"github.com/adrianliechti/timmy/internal/share"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/moby/sys/user"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -54,6 +58,18 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		if err = netw.Publish(port.protocol, port.address, port.guest); err != nil {
 			return err
 		}
+	}
+	for _, fw := range o.forwards {
+		ln, err := netw.ListenAt(fw.ip, fw.port)
+		if err != nil {
+			return fmt.Errorf("forward %s: %w", net.JoinHostPort(fw.ip, strconv.Itoa(int(fw.port))), err)
+		}
+		defer ln.Close()
+		go forwardPort(ln, fw.dial)
+	}
+	if o.attached != nil {
+		o.attached(netw)
+		defer o.attached(nil)
 	}
 	img, err := cmd.resolveRunImage(ctx, state, o)
 	if err != nil {
@@ -101,12 +117,36 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		}
 		defer restore()
 	}
-	serviceCtx, stop := context.WithCancelCause(ctx)
-	services := guestServices{ctx: serviceCtx, cancel: stop, network: netw}
+	// A container that is asked to stop outlives ctx by its grace period.
+	guestCtx := ctx
+	if o.stopGrace > 0 {
+		guestCtx = context.WithoutCancel(ctx)
+	}
+	serviceCtx, stop := context.WithCancelCause(guestCtx)
+	services := guestServices{ctx: serviceCtx, cancel: stop, network: netw, started: o.started}
 	defer func() { stop(nil); services.close() }()
+	if o.stopGrace > 0 {
+		signal := cmp.Or(o.stopSignal, config.Config.StopSignal, "SIGTERM")
+		release := context.AfterFunc(ctx, func() {
+			// There is nothing to wait for before the container's process exists.
+			if services.requestStop(signal) {
+				select {
+				case <-serviceCtx.Done():
+					return
+				case <-time.After(o.stopGrace):
+				}
+			}
+			stop(context.Cause(ctx))
+		})
+		defer release()
+	}
 	files := initFiles()
-	files["loop-job"] = []byte("exec /bin/bash /run/kw-lower/loop-container\n")
+	files["timmy-job"] = []byte("exec /bin/bash /run/kw-lower/timmy-container\n")
 	var setup strings.Builder
+	if len(o.hosts) > 0 {
+		files["timmy-hosts"] = []byte(strings.Join(o.hosts, "\n") + "\n")
+		setup.WriteString("cat /run/kw-lower/timmy-hosts >>/etc/hosts\n")
+	}
 	status, err := services.attachOutput(cmd.Stdout, cmd.Stderr, &setup)
 	if err != nil {
 		return err
@@ -121,8 +161,8 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
-	files["loop-spec"] = data
-	files["loop-container"] = []byte("set -eu\narch=" + o.platform.Architecture + "\n" + setup.String() + containerScript)
+	files["timmy-spec"] = data
+	files["timmy-container"] = []byte("set -eu\narch=" + o.platform.Architecture + "\n" + setup.String() + containerScript)
 	log, err := os.Create(filepath.Join(tmp, "boot.log"))
 	if err != nil {
 		return err
@@ -176,10 +216,7 @@ func containerEnv(image, overrides []string, tty bool) []string {
 func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, error) {
 	cmd := c.Cmd
 	if o.entrypoint != nil {
-		c.Entrypoint = nil
-		if *o.entrypoint != "" {
-			c.Entrypoint = []string{*o.entrypoint}
-		}
+		c.Entrypoint = o.entrypoint
 		cmd = nil
 	}
 	if len(o.command) > 0 {
@@ -245,7 +282,7 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	return &specs.Spec{
 		Version:  specs.Version,
 		Root:     &specs.Root{Path: "rootfs"},
-		Hostname: "loop",
+		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
 			Args: args, Env: containerEnv(c.Env, o.env, o.tty), Cwd: working, User: id,
 			Capabilities:    capabilities,
@@ -274,6 +311,60 @@ type guestServices struct {
 	network *unkernel.Network
 	pending []<-chan error
 	shares  []*share.Share
+	started func() // Called when the guest reports the container's process.
+
+	// The status connection also carries a stop request to the guest, from
+	// when the container's process exists until it has exited.
+	mu      sync.Mutex
+	control net.Conn
+}
+
+// requestStop has the guest send signal to the container's process. It
+// reports false when there is no process to signal yet, or no longer.
+func (s *guestServices) requestStop(signal string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.control == nil {
+		return false
+	}
+	_, err := fmt.Fprintf(s.control, "STOP %s\n", signal)
+	return err == nil
+}
+
+// forwardPort connects every connection that the guest makes to a forward
+// with one from dial. A target that is not there closes the guest's
+// connection: it was accepted before the target was tried and cannot be
+// refused any more.
+func forwardPort(ln net.Listener, dial func() (net.Conn, error)) {
+	for {
+		guest, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer guest.Close()
+			target, err := dial()
+			if err != nil {
+				return
+			}
+			defer target.Close()
+			done := make(chan struct{}, 2)
+			pipe := func(dst, src net.Conn) {
+				io.Copy(dst, src)
+				// Pass on the end of one direction and keep the other open.
+				if half, ok := dst.(interface{ CloseWrite() error }); ok {
+					half.CloseWrite()
+				} else {
+					dst.Close()
+				}
+				done <- struct{}{}
+			}
+			go pipe(target, guest)
+			go pipe(guest, target)
+			<-done
+			<-done
+		}()
+	}
 }
 
 func (s *guestServices) close() {
@@ -336,7 +427,7 @@ func (services *guestServices) mountVolumes(state string, volumes []volume, spec
 		if err != nil {
 			return err
 		}
-		dir := fmt.Sprintf("/run/loop-volume-%d", i)
+		dir := fmt.Sprintf("/run/timmy-volume-%d", i)
 		opts := "trans=tcp,version=9p2000.L,cache=none,noxattr,access=client,msize=65536,port=" + port
 		mode := "rw"
 		if v.readonly {
@@ -385,9 +476,27 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 	}
 
 	port, status, err := s.start(func(c net.Conn) error {
+		// The guest says START once the container's process exists, unless
+		// that has ended by then, and EXIT with its status in any case.
 		var code int
-		if _, err := fmt.Fscanf(c, "EXIT %d\n", &code); err != nil {
-			return err
+		for lines := bufio.NewReader(c); ; {
+			line, err := lines.ReadString('\n')
+			if err != nil {
+				return err
+			}
+			if line == "START\n" {
+				s.mu.Lock()
+				s.control = c
+				s.mu.Unlock()
+				if s.started != nil {
+					s.started()
+				}
+				continue
+			}
+			if _, err := fmt.Sscanf(line, "EXIT %d\n", &code); err != nil {
+				return fmt.Errorf("invalid guest status %q", line)
+			}
+			break
 		}
 		if code < 0 || code > 255 {
 			return fmt.Errorf("invalid guest exit status %d", code)
@@ -397,7 +506,13 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 				return err
 			}
 		}
-		if _, err := io.WriteString(c, "OK\n"); err != nil {
+		// A stop request must not follow the acknowledgement, which the
+		// guest reads last.
+		s.mu.Lock()
+		s.control = nil
+		_, err := io.WriteString(c, "OK\n")
+		s.mu.Unlock()
+		if err != nil {
 			return err
 		}
 		if code != 0 {

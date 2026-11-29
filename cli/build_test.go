@@ -33,7 +33,7 @@ func TestBuildOptions(t *testing.T) {
 	t.Setenv("MESSAGE", "value with spaces")
 	b, err := parseBuild([]string{dir, "-f-", "-t", "myimage", "-t", "example.org/team/myimage:v2",
 		"--build-arg", "MESSAGE", "--target", "app", "--push", "--platform", "linux/amd64,linux/arm64"},
-		strings.NewReader("FROM scratch"), io.Discard, "loop-docker")
+		strings.NewReader("FROM scratch"), io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestBuildOptions(t *testing.T) {
 		t.Fatalf("unexpected build: %+v", b)
 	}
 	for _, args := range [][]string{{"--push", dir}, {"--builder", "external-worker", dir}, {"--platform", "windows/amd64", dir}, {"-t", "bad tag", dir}, {"-o", "type=oci", dir}} {
-		if _, err := parseBuild(args, nil, io.Discard, "loop-docker"); err == nil {
+		if _, err := parseBuild(args, nil, io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted invalid build options %v", args)
 		}
 	}
@@ -125,12 +125,12 @@ func TestPushArchive(t *testing.T) {
 }
 
 func TestGuestBuildAndPush(t *testing.T) {
-	if os.Getenv("LOOP_DOCKER_TEST_GUEST") != "1" {
-		t.Skip("set LOOP_DOCKER_TEST_GUEST=1 to boot unkernel")
+	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
+		t.Skip("set TIMMY_TEST_GUEST=1 to boot unkernel")
 	}
 	testRegistry(t)
-	if os.Getenv("LOOP_DOCKER_HOME") == "" {
-		t.Setenv("LOOP_DOCKER_HOME", t.TempDir())
+	if os.Getenv("TIMMY_HOME") == "" {
+		t.Setenv("TIMMY_HOME", t.TempDir())
 	}
 	dir := t.TempDir()
 	// A native executable and a nested execve distinguish real execution of
@@ -159,7 +159,7 @@ RUN --mount=type=cache,target=/cache ["/probe"]
 		t.Fatal(err)
 	}
 	// A subsequent push must find the same saved index.
-	if err := (Command{}).Run(t.Context(), []string{"push", tag}); err != nil {
+	if err := (Command{}).Run(t.Context(), []string{"image", "push", tag}); err != nil {
 		t.Fatal(err)
 	}
 	index, err := remote.Index(name.MustParseReference(tag), remote.WithAuthFromKeychain(authn.DefaultKeychain))
@@ -212,6 +212,7 @@ RUN --mount=type=cache,target=/cache ["/probe"]
 	t.Run("run", func(t *testing.T) { testGuestRun(t, tag) })
 	t.Run("stdio", func(t *testing.T) { testGuestStdio(t, tag) })
 	t.Run("publish-ports", func(t *testing.T) { testGuestPublish(t, tag) })
+	t.Run("compose", func(t *testing.T) { testGuestCompose(t, tag) })
 	slices.Sort(platforms)
 	if !slices.Equal(platforms, []string{"amd64", "arm64"}) {
 		t.Fatalf("wrong platforms: %v", platforms)

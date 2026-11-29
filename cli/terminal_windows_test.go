@@ -12,7 +12,7 @@ import (
 // Use a private console so this also runs with redirected CI streams and
 // changing the cursor or keyboard mode cannot disturb the invoking terminal.
 func TestWindowsConsole(t *testing.T) {
-	const child = "LOOP_DOCKER_TEST_PRIVATE_CONSOLE"
+	const child = "TIMMY_TEST_PRIVATE_CONSOLE"
 	if os.Getenv(child) == "" {
 		exe, err := os.Executable()
 		if err != nil {

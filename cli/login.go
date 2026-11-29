@@ -183,8 +183,8 @@ func storeLogin(ctx context.Context, dir string, entry types.AuthConfig) error {
 		return err
 	}
 	// Each save rewrites config.json. Reload it under the lock so concurrent
-	// loop-docker logins for different registries preserve each other's entries.
-	lock := flock.New(filepath.Join(dir, ".loop-docker-login.lock"))
+	// logins for different registries preserve each other's entries.
+	lock := flock.New(filepath.Join(dir, ".timmy-login.lock"))
 	if _, err := lock.TryLockContext(ctx, 50*time.Millisecond); err != nil {
 		return err
 	}

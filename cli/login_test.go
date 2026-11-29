@@ -32,7 +32,7 @@ func loginWithInput(t *testing.T, input string, args ...string) (string, error) 
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err = (Command{Stdin: f, Stdout: &out, Stderr: &out}).Run(t.Context(), append([]string{"login"}, args...))
+	err = (Command{Stdin: f, Stdout: &out, Stderr: &out}).Run(t.Context(), append([]string{"registry", "login"}, args...))
 	return out.String(), err
 }
 
@@ -129,12 +129,12 @@ esac
 }
 
 func TestGuestPrivateBase(t *testing.T) {
-	if os.Getenv("LOOP_DOCKER_TEST_GUEST") != "1" {
-		t.Skip("set LOOP_DOCKER_TEST_GUEST=1 to boot unkernel")
+	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
+		t.Skip("set TIMMY_TEST_GUEST=1 to boot unkernel")
 	}
 	testRegistry(t)
-	if os.Getenv("LOOP_DOCKER_HOME") == "" {
-		t.Setenv("LOOP_DOCKER_HOME", t.TempDir())
+	if os.Getenv("TIMMY_HOME") == "" {
+		t.Setenv("TIMMY_HOME", t.TempDir())
 	}
 	dir := t.TempDir()
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-s -w", "-o", filepath.Join(dir, "private-registry"), filepath.Join("testdata", "private-registry.go"))

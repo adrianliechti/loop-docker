@@ -72,21 +72,21 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	}
 	cfg.InitFiles = initFiles()
 	if j.Build != nil {
-		args := append([]string{"/bin/sh", "/run/kw-lower/loop-worker"}, j.Build...)
+		args := append([]string{"/bin/sh", "/run/kw-lower/timmy-worker"}, j.Build...)
 		quoted := make([]string, len(args))
 		for i, arg := range args {
 			quoted[i] = shQuote(arg)
 		}
-		cfg.InitFiles["loop-worker"] = []byte(workerScript)
-		cfg.InitFiles["loop-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
+		cfg.InitFiles["timmy-worker"] = []byte(workerScript)
+		cfg.InitFiles["timmy-job"] = []byte("exec " + strings.Join(quoted, " ") + "\n")
 	} else {
-		cfg.InitFiles["loop-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/wdd\n")
+		cfg.InitFiles["timmy-job"] = []byte("[ -x /usr/bin/docker ] || { echo 'No legacy Docker image store in this guest' >&2; exit 1; }\nexec /usr/local/bin/docker image save " + shQuote(j.LegacyTag) + " >/dev/wdd\n")
 	}
 	if j.Dockerfile != nil {
-		cfg.InitFiles["loop-Dockerfile"] = j.Dockerfile
+		cfg.InitFiles["timmy-Dockerfile"] = j.Dockerfile
 	}
 	if j.Ignore != nil {
-		cfg.InitFiles["loop-ignore"] = *j.Ignore
+		cfg.InitFiles["timmy-ignore"] = *j.Ignore
 	}
 	cfg.Disks = disks
 	cfg.Network, err = unkernel.NewNetwork(context.WithoutCancel(ctx))
@@ -331,7 +331,7 @@ func initFiles() map[string][]byte {
 		"kw/layer/usr/local/sbin/kw-init": guestInit,
 		// An invalid distro normally boots an interactive rescue shell. End a
 		// headless build with a diagnostic instead of waiting for console input.
-		"etc/inittab": []byte("::sysinit:/bin/sh /loop-rescue\n"),
-		"loop-rescue": []byte("echo 'Failed to mount the unkernel guest distro' >&2\n[ ! -f /run/kw-overlay.msg ] || /bin/busybox cat /run/kw-overlay.msg >&2\nexec /bin/busybox halt -f\n"),
+		"etc/inittab":  []byte("::sysinit:/bin/sh /timmy-rescue\n"),
+		"timmy-rescue": []byte("echo 'Failed to mount the unkernel guest distro' >&2\n[ ! -f /run/kw-overlay.msg ] || /bin/busybox cat /run/kw-overlay.msg >&2\nexec /bin/busybox halt -f\n"),
 	}
 }

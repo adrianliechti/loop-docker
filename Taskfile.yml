@@ -4,11 +4,15 @@ tasks:
   unkernel:download:
     desc: Update go-unkernel, then rebuild the CLI
     cmds:
-      - go get github.com/adrianliechti/go-unkernel@latest
+      # A checkout of go-unkernel beside this one may stand in for the release.
+      - go mod edit -dropreplace github.com/adrianliechti/go-unkernel
+      # Ask the repository itself: for a while after a push, the module proxy
+      # still answers with the commit before it.
+      - GOPROXY=direct go get github.com/adrianliechti/go-unkernel@latest
       - go build .
 
   guest:build:
-    desc: Rebuild the embedded guest image, by default in a loop-docker container
+    desc: Rebuild the embedded guest image, by default in a timmy container
     vars:
       ENGINE: '{{.ENGINE | default "go run ."}}'
     cmds:

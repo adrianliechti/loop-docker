@@ -1,0 +1,665 @@
+package cli
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/adrianliechti/go-unkernel"
+	"github.com/compose-spec/compose-go/v2/types"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/spf13/pflag"
+)
+
+type composeRunOptions struct {
+	build, noBuild, noDeps, abort, quietPull bool
+	pull, exitCodeFrom                       string
+	grace                                    *time.Duration // For every service, in place of its own.
+}
+
+// composeRun runs the services of a project, each in a guest of its own, until
+// all of them have exited or the context ends.
+func (cmd Command) composeRun(ctx context.Context, source composeSource, args []string) error {
+	f := cmd.composeFlags("run", "[OPTIONS] [SERVICE...]")
+	var o composeRunOptions
+	f.BoolVar(&o.build, "build", false, "Build the images of the services again before starting them")
+	f.BoolVar(&o.noBuild, "no-build", false, "Do not build an image that is missing")
+	f.StringVar(&o.pull, "pull", "", "When to pull the images, for all services (always, missing or never)")
+	f.BoolVar(&o.noDeps, "no-deps", false, "Do not start what the named services depend on")
+	f.BoolVar(&o.abort, "abort-on-container-exit", false, "Stop all services when one of them exits")
+	f.StringVar(&o.exitCodeFrom, "exit-code-from", "", "Stop all services when this one exits, and exit with its status")
+	timeout := f.IntP("timeout", "t", 10, "Seconds that a service has to stop before it is ended")
+	f.BoolVar(&o.quietPull, "quiet-pull", false, "Pull without progress output")
+	noPrefix := f.Bool("no-log-prefix", false, "Print the output without the name of its service")
+	noColor := f.Bool("no-color", false, "Print the names of the services without color")
+	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	switch {
+	case o.build && o.noBuild:
+		return errors.New("choose --build or --no-build")
+	case !slices.Contains([]string{"", "always", "missing", "never"}, o.pull):
+		return fmt.Errorf("invalid --pull policy %q", o.pull)
+	case *timeout < 0:
+		return errors.New("--timeout cannot be negative")
+	}
+	if f.Changed("timeout") {
+		grace := time.Duration(*timeout) * time.Second
+		o.grace = &grace
+	}
+	project, err := source.load(ctx, f.Args(), !o.noDeps)
+	if err != nil {
+		return err
+	}
+	if len(project.Services) == 0 {
+		return errors.New("the project has no service to run")
+	}
+	if _, ok := project.Services[o.exitCodeFrom]; !ok && o.exitCodeFrom != "" {
+		return fmt.Errorf("no service %q for --exit-code-from", o.exitCodeFrom)
+	}
+	state, err := stateDir()
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(state, 0700); err != nil {
+		return err
+	}
+
+	run := &serviceRun{options: o, services: map[string]*service{}}
+	run.start = func(ctx context.Context, s *service, o runOptions) error { return s.out.runContainer(ctx, o) }
+	run.log = &serviceLog{stdout: cmd.Stdout, stderr: cmd.Stderr, prefix: !*noPrefix}
+	if !*noColor && os.Getenv("NO_COLOR") == "" && hostTerminal(cmd.Stdin, cmd.Stdout, false) != nil {
+		if restore, err := enableTerminalOutput(cmd.Stdout); err == nil {
+			defer restore()
+			run.log.color = true
+		}
+	}
+	for _, name := range project.ServiceNames() {
+		run.log.width = max(run.log.width, len(name))
+	}
+	// Have every image before the first service starts.
+	for i, name := range project.ServiceNames() {
+		s := &service{config: project.Services[name], started: make(chan struct{}), done: make(chan struct{})}
+		image, platform, err := serviceImage(project, s.config)
+		if err != nil {
+			return err
+		}
+		img, err := cmd.ensureImage(ctx, state, project, s.config, o)
+		if err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		config, err := img.ConfigFile()
+		if err != nil {
+			return err
+		}
+		if s.options, err = serviceOptions(project, s.config, image, platform); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+		s.options.stopGrace = 10 * time.Second
+		if o.grace != nil {
+			s.options.stopGrace = *o.grace
+		} else if s.config.StopGracePeriod != nil {
+			s.options.stopGrace = time.Duration(*s.config.StopGracePeriod)
+		}
+		for j, port := range s.options.ports {
+			// A port that is published without a host port gets a free one.
+			ip, number, _ := net.SplitHostPort(port.address)
+			if number != "0" {
+				continue
+			}
+			if port.address, err = freeAddress(port.protocol, ip); err != nil {
+				return err
+			}
+			s.options.ports[j] = port
+			fmt.Fprintf(cmd.Stderr, "Service %s: port %d/%s is published at %s\n", name, port.guest, port.protocol, port.address)
+		}
+		s.ports = servicePorts(s.config, config.Config.ExposedPorts)
+		s.out = Command{Name: cmd.Name, Stdin: cmd.Stdin, Stdout: run.log.writer(name, i, false), Stderr: run.log.writer(name, i, true)}
+		if ignored := unsupported(map[string]bool{
+			"cap_add": len(s.config.CapAdd) > 0, "configs": len(s.config.Configs) > 0, "devices": len(s.config.Devices) > 0,
+			"network_mode": s.config.NetworkMode != "" && s.config.NetworkMode != "bridge", "privileged": s.config.Privileged,
+			"scale": s.config.Scale != nil && *s.config.Scale > 1, "secrets": len(s.config.Secrets) > 0,
+		}); ignored != "" {
+			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
+		}
+		for _, dependency := range slices.Sorted(maps.Keys(s.config.DependsOn)) {
+			if s.config.DependsOn[dependency].Condition == types.ServiceConditionHealthy {
+				fmt.Fprintf(cmd.Stderr, "Service %s: health checks are not run, it starts as soon as %s has started\n", name, dependency)
+			}
+		}
+		run.services[name] = s
+	}
+	for _, warning := range run.connect() {
+		fmt.Fprintln(cmd.Stderr, warning)
+	}
+	return run.wait(ctx)
+}
+
+// ensureImage makes sure that the image of a service is in the store, by
+// building or pulling it as the service and the options say.
+func (cmd Command) ensureImage(ctx context.Context, state string, project *types.Project, s types.ServiceConfig, o composeRunOptions) (v1.Image, error) {
+	image, platform, err := serviceImage(project, s)
+	if err != nil {
+		return nil, err
+	}
+	policy, every, err := s.GetPullPolicy()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case o.pull != "":
+		policy = o.pull
+	case policy == types.PullPolicyRefresh && every == 0:
+		policy = "always"
+	case policy != types.PullPolicyAlways && policy != types.PullPolicyNever && policy != types.PullPolicyBuild:
+		// A refresh after some time would need the time of the last pull.
+		policy = "missing"
+	}
+	pulls := cmd
+	if o.quietPull {
+		pulls.Stderr = io.Discard
+	}
+	local := func(pull string) (v1.Image, error) {
+		return pulls.resolveRunImage(ctx, state, runOptions{image: image, pull: pull, platform: platform})
+	}
+	if s.Build == nil {
+		if policy == types.PullPolicyBuild {
+			policy = "missing"
+		}
+		return local(policy)
+	}
+	// A service that can be built is built unless its image is here.
+	if !o.build && policy != types.PullPolicyBuild {
+		img, err := local("never")
+		if err == nil || (!errors.Is(err, errNoImage) && !errors.Is(err, errPlatform) && !errors.Is(err, os.ErrNotExist)) {
+			return img, err
+		}
+		if o.noBuild && s.Image != "" && policy != "never" {
+			return local("missing")
+		}
+	}
+	if o.noBuild {
+		return nil, fmt.Errorf("%w %s, and --no-build was given", errNoImage, familiarImage(image))
+	}
+	if err := cmd.buildService(ctx, project, s, composeBuildOptions{}); err != nil {
+		return nil, err
+	}
+	return local("never")
+}
+
+// serviceOptions translates a service into the options of a run.
+func serviceOptions(project *types.Project, s types.ServiceConfig, image string, platform v1.Platform) (runOptions, error) {
+	o := runOptions{
+		image: image, pull: "never", platform: platform, tty: s.Tty,
+		workdir: s.WorkingDir, user: s.User, command: s.Command,
+		hostname: cmp.Or(s.Hostname, s.Name), stopSignal: s.StopSignal,
+	}
+	if s.Entrypoint != nil {
+		o.entrypoint = s.Entrypoint
+	}
+	if o.workdir != "" && !path.IsAbs(o.workdir) {
+		return o, errors.New("working_dir requires an absolute Linux path")
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Environment)) {
+		// A variable without a value that the environment does not have is unset.
+		if value := s.Environment[name]; value != nil {
+			o.env = append(o.env, name+"="+*value)
+		}
+	}
+	for _, p := range s.Ports {
+		protocol := cmp.Or(p.Protocol, "tcp")
+		published, err := strconv.ParseUint(cmp.Or(p.Published, "0"), 10, 16)
+		if err != nil || p.Target == 0 || p.Target > 65535 || (protocol != "tcp" && protocol != "udp") {
+			return o, fmt.Errorf("unsupported port %s:%d/%s, publish one host port for one container port", p.Published, p.Target, protocol)
+		}
+		address := net.JoinHostPort(cmp.Or(p.HostIP, "0.0.0.0"), strconv.FormatUint(published, 10))
+		o.ports = append(o.ports, publishedPort{protocol, address, uint16(p.Target)})
+	}
+	targets := map[string]bool{}
+	for _, mount := range s.Volumes {
+		v := volume{source: mount.Source, target: path.Clean(mount.Target), readonly: mount.ReadOnly}
+		switch {
+		case mount.Type == types.VolumeTypeTmpfs, mount.Type == types.VolumeTypeVolume && mount.Source == "":
+			// The file system of a container does not outlive it either.
+			continue
+		case mount.Type == types.VolumeTypeVolume:
+			v.named, v.source = true, cmp.Or(project.Volumes[mount.Source].Name, mount.Source)
+			if !volumeName.MatchString(v.source) || !filepath.IsLocal(v.source) {
+				return o, fmt.Errorf("unsupported volume name %q", v.source)
+			}
+		case mount.Type != types.VolumeTypeBind:
+			return o, fmt.Errorf("unsupported %s mount at %s", mount.Type, mount.Target)
+		}
+		if !path.IsAbs(mount.Target) || v.target == "/" || targets[v.target] {
+			return o, fmt.Errorf("invalid or repeated mount target %q", mount.Target)
+		}
+		targets[v.target] = true
+		o.volumes = append(o.volumes, v)
+	}
+	return o, nil
+}
+
+// servicePorts returns the TCP ports on which other services reach s: the
+// ones that it exposes or publishes and the ones that its image declares.
+func servicePorts(s types.ServiceConfig, declared map[string]struct{}) []uint16 {
+	found := map[uint16]bool{}
+	add := func(spec string) {
+		ports, protocol, _ := strings.Cut(spec, "/")
+		first, last, isRange := strings.Cut(ports, "-")
+		low, err := strconv.ParseUint(first, 10, 16)
+		high := low
+		if isRange && err == nil {
+			high, err = strconv.ParseUint(last, 10, 16)
+		}
+		if err != nil || (protocol != "" && protocol != "tcp") {
+			return
+		}
+		for port := low; port > 0 && port <= high; port++ {
+			found[uint16(port)] = true
+		}
+	}
+	for _, spec := range s.Expose {
+		add(spec)
+	}
+	for spec := range declared {
+		add(spec)
+	}
+	for _, p := range s.Ports {
+		if cmp.Or(p.Protocol, "tcp") == "tcp" && p.Target > 0 && p.Target <= 65535 {
+			found[uint16(p.Target)] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
+}
+
+func freeAddress(protocol, ip string) (string, error) {
+	if protocol == "udp" {
+		conn, err := net.ListenPacket("udp", net.JoinHostPort(ip, "0"))
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		return conn.LocalAddr().String(), nil
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		return "", err
+	}
+	defer ln.Close()
+	return ln.Addr().String(), nil
+}
+
+type service struct {
+	config  types.ServiceConfig
+	options runOptions
+	ports   []uint16 // TCP ports for the other services.
+	out     Command  // Prints with the name of the service.
+
+	started chan struct{} // Closed when its process exists, or has run.
+	once    sync.Once
+	done    chan struct{} // Closed when it will not run again. Then code and err are set.
+	code    int
+	err     error // Why it did not run.
+}
+
+func (s *service) markStarted() { s.once.Do(func() { close(s.started) }) }
+
+// serviceRun is the state of one compose run.
+//
+// Every service has a guest and a private network of its own. In the hosts
+// file of each, the others have addresses of their own outside that network,
+// so that two of them can serve the same port. What a service sends to such
+// an address arrives at its gateway, in this process, which listens there on
+// the ports of the other service and connects them to the other guest.
+type serviceRun struct {
+	options  composeRunOptions
+	services map[string]*service
+	log      *serviceLog
+	// start runs the container of a service until it exits.
+	start func(context.Context, *service, runOptions) error
+
+	mu       sync.Mutex
+	networks map[string]*unkernel.Network // Of the services whose guest runs now.
+}
+
+// serviceAddress is where the other services find the one with this index.
+// A link-local address reaches the gateway like any other, and a port there
+// that no service declares is refused at once rather than looked for on the
+// host's own network.
+func serviceAddress(index int) string {
+	return fmt.Sprintf("169.254.%d.%d", 127+index/250, 2+index%250)
+}
+
+// dial connects to a port of a service in its guest.
+func (r *serviceRun) dial(name string, port uint16) (net.Conn, error) {
+	r.mu.Lock()
+	network := r.networks[name]
+	r.mu.Unlock()
+	if network == nil {
+		return nil, net.ErrClosed
+	}
+	// A guest that is still starting does not answer.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return network.Dial(ctx, port)
+}
+
+// connect gives every service the names of the others and forwards to their
+// ports. It returns what it could not make of the extra hosts.
+func (r *serviceRun) connect() (warnings []string) {
+	names := slices.Sorted(maps.Keys(r.services))
+	for _, name := range names {
+		s := r.services[name]
+		s.options.hosts = []string{unkernel.GuestIP + " " + strings.Join(serviceNames(s.config), " ")}
+		for index, other := range names {
+			if other == name {
+				continue
+			}
+			called := serviceNames(r.services[other].config)
+			for _, link := range s.config.Links {
+				if linked, alias, ok := strings.Cut(link, ":"); ok && linked == other {
+					called = append(called, alias)
+				}
+			}
+			address := serviceAddress(index)
+			s.options.hosts = append(s.options.hosts, address+" "+strings.Join(called, " "))
+			for _, port := range r.services[other].ports {
+				s.options.forwards = append(s.options.forwards, forward{ip: address, port: port, dial: func() (net.Conn, error) {
+					return r.dial(other, port)
+				}})
+			}
+		}
+		for _, host := range slices.Sorted(maps.Keys(s.config.ExtraHosts)) {
+			for _, ip := range s.config.ExtraHosts[host] {
+				if ip == "host-gateway" {
+					// As in Docker, the host itself.
+					ip = unkernel.HostIP
+				}
+				if net.ParseIP(ip) == nil {
+					warnings = append(warnings, fmt.Sprintf("Service %s: ignoring the extra host %s, %q is not an IP address", name, host, ip))
+					continue
+				}
+				s.options.hosts = append(s.options.hosts, ip+" "+host)
+			}
+		}
+	}
+	return warnings
+}
+
+// serviceNames returns what other services call s.
+func serviceNames(s types.ServiceConfig) []string {
+	names := []string{s.Name}
+	add := func(name string) {
+		if name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	add(s.ContainerName)
+	add(s.Hostname)
+	for _, network := range slices.Sorted(maps.Keys(s.Networks)) {
+		if s.Networks[network] != nil {
+			for _, alias := range s.Networks[network].Aliases {
+				add(alias)
+			}
+		}
+	}
+	return names
+}
+
+// wait starts the services and returns when the last has exited.
+func (r *serviceRun) wait(ctx context.Context) error {
+	group, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	defer context.AfterFunc(ctx, func() { r.log.event("", "Stopping the services") })()
+	names := slices.Sorted(maps.Keys(r.services))
+	finished := make(chan string, len(names))
+	for _, name := range names {
+		s := r.services[name]
+		go func() {
+			// A service that waits for this one sees it finished only after
+			// the loop below was told, and so comes after it there.
+			defer func() { finished <- name; close(s.done) }()
+			if s.err = r.dependencies(group, s); s.err == nil {
+				r.supervise(group, s)
+			}
+		}()
+	}
+	var failure error
+	var first *service
+	for range names {
+		name := <-finished
+		s := r.services[name]
+		if group.Err() != nil {
+			continue
+		}
+		switch {
+		case s.err != nil:
+			failure = fmt.Errorf("service %s: %w", name, s.err)
+			stop(failure)
+		case r.options.abort || name == r.options.exitCodeFrom:
+			// A service that only prepares for the one whose status counts,
+			// such as a migration, may exit before it.
+			first = s
+			r.log.event("", "Stopping the other services")
+			stop(errors.New("a service exited"))
+		}
+	}
+	for _, name := range names {
+		r.services[name].out.Stdout.(*lineWriter).flush()
+		r.services[name].out.Stderr.(*lineWriter).flush()
+	}
+	switch {
+	case ctx.Err() != nil:
+		return context.Cause(ctx)
+	case failure != nil:
+		return failure
+	case r.options.exitCodeFrom != "":
+		// All services may have exited without one stopping the others.
+		first = r.services[r.options.exitCodeFrom]
+	}
+	if first != nil && first.code != 0 {
+		return ExitStatus(first.code)
+	}
+	return nil
+}
+
+// dependencies waits until s may start.
+func (r *serviceRun) dependencies(ctx context.Context, s *service) error {
+	for _, name := range slices.Sorted(maps.Keys(s.config.DependsOn)) {
+		dependency, on := r.services[name], s.config.DependsOn[name]
+		if dependency == nil {
+			continue // It is not part of this run.
+		}
+		var err error
+		if on.Condition == types.ServiceConditionCompletedSuccessfully {
+			select {
+			case <-dependency.done:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+			if dependency.err != nil {
+				err = fmt.Errorf("%s, which it depends on, did not run", name)
+			} else if dependency.code != 0 {
+				err = fmt.Errorf("%s, which it depends on, exited with status %d", name, dependency.code)
+			}
+		} else {
+			select {
+			case <-dependency.started:
+			case <-dependency.done:
+				select {
+				case <-dependency.started:
+				default:
+					err = fmt.Errorf("%s, which it depends on, did not start", name)
+				}
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}
+		if err != nil && on.Required {
+			return err
+		}
+	}
+	return nil
+}
+
+// supervise runs s, and again as its restart policy says, until it stays
+// stopped or the context ends.
+func (r *serviceRun) supervise(ctx context.Context, s *service) {
+	name := s.config.Name
+	delay := 100 * time.Millisecond
+	for restarts := 0; ; restarts++ {
+		o := s.options
+		// The other services reach this one through its network.
+		o.attached = func(network *unkernel.Network) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.networks == nil {
+				r.networks = map[string]*unkernel.Network{}
+			}
+			if network == nil {
+				delete(r.networks, name)
+			} else {
+				r.networks[name] = network
+			}
+		}
+		o.started = s.markStarted
+		began := time.Now()
+		err := r.start(ctx, s, o)
+		var status ExitStatus
+		switch {
+		case err == nil:
+			s.code = 0
+		case errors.As(err, &status):
+			s.code = status.ExitCode()
+		default:
+			// A service that was stopped before it had started did not fail.
+			if ctx.Err() == nil {
+				s.err = err
+			}
+			return
+		}
+		// It ran, if too briefly for the guest to say so.
+		s.markStarted()
+		r.log.event(name, fmt.Sprintf("exited with code %d", s.code))
+		if ctx.Err() != nil || !restartService(s.config.Restart, s.code, restarts) {
+			return
+		}
+		// Like Docker, wait twice as long each time, and start over once the
+		// service has stayed up for a while.
+		if time.Since(began) > 10*time.Second {
+			delay = 100 * time.Millisecond
+		}
+		r.log.event(name, fmt.Sprintf("restarting in %s", delay))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, time.Minute)
+	}
+}
+
+// restartService applies a restart policy: no, always, unless-stopped or
+// on-failure with an optional number of retries.
+func restartService(policy string, code, restarts int) bool {
+	kind, limit, limited := strings.Cut(policy, ":")
+	switch kind {
+	case types.RestartPolicyAlways, types.RestartPolicyUnlessStopped:
+		return true
+	case types.RestartPolicyOnFailure:
+		retries, err := strconv.Atoi(limit)
+		return code != 0 && (!limited || err != nil || restarts < retries)
+	}
+	return false
+}
+
+// serviceLog prints the output of all services line by line, each line with
+// the name of its service.
+type serviceLog struct {
+	mu             sync.Mutex
+	stdout, stderr io.Writer
+	width          int
+	prefix, color  bool
+}
+
+// The colors that Docker Compose gives to its services, in its order.
+var serviceColors = []string{"36", "33", "32", "35", "34", "96", "93", "92", "95", "94"}
+
+func (l *serviceLog) paint(index int, text string) string {
+	if !l.color {
+		return text
+	}
+	return "\x1b[" + serviceColors[index%len(serviceColors)] + "m" + text + "\x1b[0m"
+}
+
+func (l *serviceLog) writer(name string, index int, errors bool) *lineWriter {
+	w := &lineWriter{log: l, out: l.stdout}
+	if errors {
+		w.out = l.stderr
+	}
+	if l.prefix {
+		w.prefix = l.paint(index, fmt.Sprintf("%-*s |", l.width, name)) + " "
+	}
+	return w
+}
+
+// event reports what happened to a service, or to all with an empty name.
+func (l *serviceLog) event(name, text string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fmt.Fprintln(l.stderr, strings.TrimSpace(name+" "+text))
+}
+
+// lineWriter passes on whole lines, so that the lines of services that write
+// at the same time do not mix.
+type lineWriter struct {
+	log    *serviceLog
+	out    io.Writer
+	prefix string
+	buf    []byte
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.log.mu.Lock()
+	defer w.log.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		end := bytes.IndexByte(w.buf, '\n') + 1
+		if end == 0 && len(w.buf) < 64<<10 {
+			return len(p), nil
+		}
+		if end == 0 {
+			// Break a line that is too long to hold.
+			w.buf, end = append(w.buf, '\n'), len(w.buf)+1
+		}
+		if _, err := w.out.Write(append([]byte(w.prefix), w.buf[:end]...)); err != nil {
+			return 0, err
+		}
+		w.buf = append(w.buf[:0], w.buf[end:]...)
+	}
+}
+
+// flush prints what a service wrote last without ending the line.
+func (w *lineWriter) flush() {
+	w.log.mu.Lock()
+	defer w.log.mu.Unlock()
+	if len(w.buf) > 0 {
+		w.out.Write(append(append([]byte(w.prefix), w.buf...), '\n'))
+		w.buf = nil
+	}
+}

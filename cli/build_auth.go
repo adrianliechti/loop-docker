@@ -63,8 +63,8 @@ func attachBuildAuth(ctx context.Context, network *unkernel.Network, files map[s
 		defer close(done)
 		_ = server.Serve(tls.NewListener(listener, tlsConfig))
 	}()
-	files["loop-auth-ca.pem"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	files["loop-auth-curl"] = []byte(fmt.Sprintf("url = \"https://%s/credentials\"\nheader = \"Authorization: Bearer %s\"\ncacert = \"/run/kw-lower/loop-auth-ca.pem\"\n", listener.Addr(), token))
+	files["timmy-auth-ca.pem"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	files["timmy-auth-curl"] = []byte(fmt.Sprintf("url = \"https://%s/credentials\"\nheader = \"Authorization: Bearer %s\"\ncacert = \"/run/kw-lower/timmy-auth-ca.pem\"\n", listener.Addr(), token))
 	return func() {
 		server.Close()
 		<-done

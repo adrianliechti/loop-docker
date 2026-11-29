@@ -10,9 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -22,6 +20,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/spf13/pflag"
 )
 
 const refName = "org.opencontainers.image.ref.name"
@@ -52,6 +51,32 @@ func imagePlatform(s string) (v1.Platform, error) {
 	default:
 		return v1.Platform{}, fmt.Errorf("unsupported platform %q", s)
 	}
+}
+
+// platformFlags are the two ways to choose among the variants of an image:
+// --platform, or --arch for the architecture alone.
+type platformFlags struct{ platform, arch string }
+
+func (p *platformFlags) add(f *pflag.FlagSet, usage string) {
+	f.StringVar(&p.platform, "platform", "", usage+" (linux/arm64 or linux/amd64)")
+	f.StringVarP(&p.arch, "arch", "a", "", "The same by architecture alone (arm64 or amd64)")
+}
+
+// get returns the chosen platform, or fallback when no flag was given. With
+// neither it returns nil.
+func (p platformFlags) get(fallback string) (*v1.Platform, error) {
+	name := p.platform
+	if name == "" && p.arch != "" {
+		name = "linux/" + p.arch
+	}
+	if name == "" {
+		name = fallback
+	}
+	if name == "" {
+		return nil, nil
+	}
+	platform, err := imagePlatform(name)
+	return &platform, err
 }
 
 func namedDescriptor(d v1.Descriptor, ref string) v1.Descriptor {
@@ -246,52 +271,14 @@ func (cmd Command) pullImage(ctx context.Context, state, image string, platform 
 	return platformImage(idx, d, platform, "")
 }
 
-func listImages(dir, filter string, quiet bool, out io.Writer) error {
-	idx, err := openStore(dir)
+// familiarImage shortens a stored reference for display, for example
+// docker.io/library/alpine:latest to alpine:latest.
+func familiarImage(stored string) string {
+	ref, err := reference.ParseNormalizedNamed(stored)
 	if err != nil {
-		return err
+		return stored
 	}
-	catalog, err := idx.IndexManifest()
-	if err != nil {
-		return err
-	}
-	rows := []string{}
-	for _, d := range catalog.Manifests {
-		repo, tag := "<none>", "<none>"
-		if raw := d.Annotations[imageName]; raw != "" {
-			ref, err := reference.ParseNormalizedNamed(raw)
-			if err != nil {
-				return err
-			}
-			repo = reference.FamiliarName(ref)
-			if t, ok := ref.(reference.Tagged); ok {
-				tag = t.Tag()
-			}
-			if filter != "" && filter != repo && filter != reference.FamiliarString(ref) && filter != ref.Name() && filter != raw {
-				continue
-			}
-		} else if filter != "" {
-			continue
-		}
-		if len(d.Digest.Hex) < 12 {
-			return errors.New("local image has no valid digest")
-		}
-		id := d.Digest.Hex[:12]
-		if quiet {
-			rows = append(rows, id)
-		} else {
-			rows = append(rows, repo+"\t"+tag+"\t"+id)
-		}
-	}
-	slices.Sort(rows)
-	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if !quiet {
-		fmt.Fprintln(w, "REPOSITORY\tTAG\tIMAGE ID")
-	}
-	for _, row := range rows {
-		fmt.Fprintln(w, row)
-	}
-	return w.Flush()
+	return reference.FamiliarString(ref)
 }
 
 type cachedImage interface {

@@ -9,9 +9,9 @@ finish() {
     status=$?
     trap - EXIT
     cd /
-    umount /run/loop-context 2>/dev/null || true
-    umount /run/loop-result 2>/dev/null || true
-    if [ -f /run/kw-lower/loop-worker ]; then rm -rf /data/loop-docker/staging; fi
+    umount /run/timmy-context 2>/dev/null || true
+    umount /run/timmy-result 2>/dev/null || true
+    if [ -f /run/kw-lower/timmy-worker ]; then rm -rf /data/timmy/staging; fi
     sync
     if [ "$status" = 0 ]; then exec "$bb" poweroff -f; fi
     echo "Unkernel guest failed (exit $status)" >&2
@@ -20,4 +20,4 @@ finish() {
 trap finish EXIT
 /usr/lib/kw/rc
 /usr/lib/kw/net
-/bin/sh /run/kw-lower/loop-job
+/bin/sh /run/kw-lower/timmy-job

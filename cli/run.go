@@ -11,7 +11,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/adrianliechti/go-unkernel"
 	"github.com/docker/cli/pkg/kvfile"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/spf13/pflag"
@@ -21,12 +23,33 @@ type runOptions struct {
 	interactive, tty    bool
 	image               string
 	pull, workdir, user string
-	entrypoint          *string
+	entrypoint          []string // Replaces the image's entrypoint and command unless nil.
 	platform            v1.Platform
 	command             []string
 	env                 []string
 	ports               []publishedPort
 	volumes             []volume
+
+	// The rest is for a service of compose up. It has no flag of run.
+	hostname string    // The default is "timmy".
+	hosts    []string  // Lines for the container's /etc/hosts.
+	forwards []forward // The other services, as this one reaches them.
+	started  func()    // Called when the container's process exists.
+	// Called with the network of the guest when it has one, so that other
+	// services can reach it, and with nil when it is gone.
+	attached func(*unkernel.Network)
+	// When the context ends, the container gets stopSignal, or the image's
+	// own, and stopGrace to exit. With no grace the guest ends at once.
+	stopSignal string
+	stopGrace  time.Duration
+}
+
+// A forward gives the guest a TCP service at an address outside its network:
+// what the guest connects to there is passed on to a connection from dial.
+type forward struct {
+	ip   string
+	port uint16
+	dial func() (net.Conn, error)
 }
 type publishedPort struct {
 	protocol, address string
@@ -50,9 +73,11 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f := pflag.NewFlagSet("run", pflag.ContinueOnError)
 	f.SetOutput(help)
 	f.SetInterspersed(false)
-	platform := f.String("platform", "linux/arm64", "Image platform (linux/arm64 or linux/amd64)")
+	var platform platformFlags
+	platform.add(f, "Platform of the image, default linux/arm64")
 	entrypoint := f.String("entrypoint", "", "Override the image entrypoint")
 	f.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container")
+	f.StringVar(&o.workdir, "cwd", "", "Working directory inside the container")
 	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
 	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
 	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
@@ -62,11 +87,12 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	f.BoolVarP(&o.interactive, "interactive", "i", false, "Attach standard input")
 	f.BoolVarP(&o.tty, "tty", "t", false, "Allocate a pseudo-terminal")
 	f.Bool("rm", false, "Remove the container on exit (always applied)")
-	for _, flag := range []string{"entrypoint", "env-file", "pull", "user"} {
+	f.Bool("remove", false, "Remove the container on exit (always applied)")
+	for _, flag := range []string{"cwd", "entrypoint", "env-file", "pull", "remove", "user"} {
 		_ = f.MarkHidden(flag)
 	}
 	f.Usage = func() {
-		fmt.Fprintf(help, "Usage: %s run [OPTIONS] IMAGE [COMMAND [ARG...]]\n", name)
+		fmt.Fprintf(help, "Usage: %s run [OPTIONS] IMAGE [ARGUMENTS...]\n", name)
 		f.PrintDefaults()
 	}
 	if err := f.Parse(args); err != nil {
@@ -76,7 +102,10 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		return o, errors.New("run requires an image")
 	}
 	if f.Changed("entrypoint") {
-		o.entrypoint = entrypoint
+		o.entrypoint = []string{}
+		if *entrypoint != "" {
+			o.entrypoint = []string{*entrypoint}
+		}
 	}
 	if o.workdir != "" && !path.IsAbs(o.workdir) {
 		return o, errors.New("--workdir requires an absolute Linux path")
@@ -96,10 +125,11 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	if err != nil {
 		return o, err
 	}
-	o.platform, err = imagePlatform(*platform)
+	chosen, err := platform.get("linux/arm64")
 	if err != nil {
 		return o, err
 	}
+	o.platform = *chosen
 	for _, s := range *ports {
 		p, err := parsePort(s)
 		if err != nil {

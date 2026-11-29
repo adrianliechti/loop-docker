@@ -28,7 +28,7 @@ func TestImageCommands(t *testing.T) {
 	testRegistry(t)
 	ctx := t.Context()
 	state := t.TempDir()
-	t.Setenv("LOOP_DOCKER_HOME", state)
+	t.Setenv("TIMMY_HOME", state)
 	const source = "registry.example.test/tools:v1"
 	const dest = "registry.example.test/tools:copy"
 	var stdout, stderr bytes.Buffer
@@ -82,12 +82,12 @@ func TestImageCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	remote.DefaultTransport = online
-	run("pull", source)
-	run("tag", source, dest)
-	if result := run("images", "-q", dest); strings.TrimSpace(result) != digest.Hex[:12] {
-		t.Fatalf("images: %q", result)
+	run("image", "pull", source)
+	run("image", "tag", source, dest)
+	if result := run("image", "list", "-q"); result != dest+"\n"+source+"\n" {
+		t.Fatalf("image list: %q", result)
 	}
-	run("push", dest)
+	run("image", "push", dest)
 	// Pushing just the cached ARM64 variant must succeed on its own.
 	out, err := remote.Get(name.MustParseReference(dest), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	if err != nil || !out.MediaType.IsImage() {
@@ -106,9 +106,9 @@ func TestImageCommands(t *testing.T) {
 	}
 	run("image", "tag", digest.Hex[:12], "offline:v2")
 	archive := filepath.Join(t.TempDir(), "archive.tar")
-	run("save", "-o", archive, source, "offline:v2")
+	run("image", "save", "-o", archive, source, "offline:v2")
 	state = t.TempDir()
-	t.Setenv("LOOP_DOCKER_HOME", state)
+	t.Setenv("TIMMY_HOME", state)
 	f, err := os.Open(archive)
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestImageCommands(t *testing.T) {
 
 func TestDockerArchiveAndRejectedLoad(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("LOOP_DOCKER_HOME", dir)
+	t.Setenv("TIMMY_HOME", dir)
 	cmd := Command{Stdout: io.Discard, Stderr: io.Discard}
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
@@ -167,7 +167,7 @@ func TestDockerArchiveAndRejectedLoad(t *testing.T) {
 	if err := os.WriteFile(file, archive.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Run(t.Context(), []string{"load", "-i", file}); err != nil {
+	if err := cmd.Run(t.Context(), []string{"image", "load", "-i", file}); err != nil {
 		t.Fatal(err)
 	}
 	idx, err := layout.ImageIndexFromPath(filepath.Join(dir, "images"))
@@ -180,7 +180,7 @@ func TestDockerArchiveAndRejectedLoad(t *testing.T) {
 	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	if err := cmd.Run(t.Context(), []string{"save", "demo"}); err != nil {
+	if err := cmd.Run(t.Context(), []string{"image", "save", "demo"}); err != nil {
 		t.Fatal(err)
 	}
 	tr := tar.NewReader(bytes.NewReader(out.Bytes()))
@@ -214,7 +214,7 @@ func TestDockerArchiveAndRejectedLoad(t *testing.T) {
 	if err := os.WriteFile(file, bad.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Run(t.Context(), []string{"load", "-i", file}); err == nil {
+	if err := cmd.Run(t.Context(), []string{"image", "load", "-i", file}); err == nil {
 		t.Fatal("accepted corrupt archive")
 	}
 	after, err := layout.ImageIndexFromPath(filepath.Join(dir, "images"))
@@ -289,9 +289,9 @@ func TestLoadUntaggedDockerArchives(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := t.TempDir()
-	t.Setenv("LOOP_DOCKER_HOME", state)
+	t.Setenv("TIMMY_HOME", state)
 	cmd := Command{Stdout: io.Discard, Stderr: io.Discard}
-	if err := cmd.Run(t.Context(), []string{"load", "-i", input}); err != nil {
+	if err := cmd.Run(t.Context(), []string{"image", "load", "-i", input}); err != nil {
 		t.Fatal(err)
 	}
 	idx, err := openStore(filepath.Join(state, "images"))

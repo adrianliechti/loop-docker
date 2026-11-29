@@ -11,32 +11,70 @@ import (
 	"github.com/spf13/pflag"
 )
 
-func (cmd Command) imageCommand(ctx context.Context, command string, args []string) error {
+const imageUsage = `Usage: %[1]s COMMAND
+
+Commands:
+  list, ls     List local images
+  pull         Pull an image from a registry
+  push         Push an image to a registry
+  tag          Give an image another name
+  delete, rm   Delete images
+  save         Save images to a tar archive
+  load         Load images from a tar archive
+
+Use '%[1]s COMMAND --help' for options.`
+
+// imageCommand runs a command on the local image store.
+func (cmd Command) imageCommand(ctx context.Context, args []string) error {
+	cmd.Name += " image"
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Fprintf(cmd.Stdout, imageUsage+"\n", cmd.Name)
+		return nil
+	}
+	command := args[0]
+	switch command {
+	case "ls":
+		command = "list"
+	case "rm":
+		command = "delete"
+	}
 	f := pflag.NewFlagSet(command, pflag.ContinueOnError)
 	f.SetOutput(cmd.Stdout)
-	var usage, platform, file string
-	var quiet bool
+	var usage, file, format string
+	var all, force, quiet, verbose bool
+	var platform platformFlags
 	switch command {
+	case "list":
+		usage = "[OPTIONS]"
+		f.BoolVarP(&quiet, "quiet", "q", false, "Only print the image names")
+		f.BoolVarP(&verbose, "verbose", "v", false, "Also print platforms, age and size")
+		f.StringVar(&format, "format", "table", "Output format (table or json)")
 	case "pull":
-		usage = "[--platform PLATFORM] IMAGE"
-		f.StringVar(&platform, "platform", "linux/arm64", "Image platform (linux/arm64 or linux/amd64)")
-	case "images":
-		usage = "[-q] [REPOSITORY[:TAG]]"
-		f.BoolVarP(&quiet, "quiet", "q", false, "Only display image IDs")
+		usage = "[OPTIONS] REFERENCE"
+		platform.add(f, "Platform to pull, default linux/arm64")
+	case "push":
+		usage = "[OPTIONS] REFERENCE"
+		platform.add(f, "Push only this platform, default all that are here")
 	case "tag":
-		usage = "SOURCE_IMAGE TARGET_IMAGE[:TAG]"
+		usage = "SOURCE TARGET"
+	case "delete":
+		usage = "[OPTIONS] [IMAGE...]"
+		f.BoolVarP(&all, "all", "a", false, "Delete all images")
+		f.BoolVarP(&force, "force", "f", false, "Ignore images that are not found")
 	case "save":
-		usage = "[-o FILE] IMAGE [IMAGE...]"
+		usage = "[OPTIONS] REFERENCE [REFERENCE...]"
 		f.StringVarP(&file, "output", "o", "-", "Archive output file (default stdout)")
 	case "load":
-		usage = "[-i FILE]"
+		usage = "[OPTIONS]"
 		f.StringVarP(&file, "input", "i", "-", "Archive input file (default stdin)")
+	default:
+		return fmt.Errorf("unknown image command %q\n%s", args[0], fmt.Sprintf(imageUsage, cmd.Name))
 	}
 	f.Usage = func() {
 		fmt.Fprintf(cmd.Stdout, "Usage: %s %s %s\n", cmd.Name, command, usage)
 		f.PrintDefaults()
 	}
-	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
+	if err := f.Parse(args[1:]); errors.Is(err, pflag.ErrHelp) {
 		return nil
 	} else if err != nil {
 		return err
@@ -47,9 +85,17 @@ func (cmd Command) imageCommand(ctx context.Context, command string, args []stri
 	}
 	dir := filepath.Join(state, "images")
 	switch command {
+	case "list":
+		if f.NArg() == 0 {
+			images, err := listImages(dir)
+			if err != nil {
+				return err
+			}
+			return writeImages(cmd.Stdout, images, format, quiet, verbose)
+		}
 	case "pull":
 		if f.NArg() == 1 {
-			p, err := imagePlatform(platform)
+			p, err := platform.get("linux/arm64")
 			if err != nil {
 				return err
 			}
@@ -57,12 +103,20 @@ func (cmd Command) imageCommand(ctx context.Context, command string, args []stri
 			if err != nil {
 				return err
 			}
-			_, err = cmd.pullImage(ctx, state, ref.String(), p)
+			_, err = cmd.pullImage(ctx, state, ref.String(), *p)
 			return err
 		}
-	case "images":
-		if f.NArg() <= 1 {
-			return listImages(dir, f.Arg(0), quiet, cmd.Stdout)
+	case "push":
+		if f.NArg() == 1 {
+			p, err := platform.get("")
+			if err != nil {
+				return err
+			}
+			tag, err := imageTag(f.Arg(0))
+			if err != nil {
+				return err
+			}
+			return cmd.pushSaved(ctx, state, tag, p)
 		}
 	case "tag":
 		if f.NArg() == 2 {
@@ -88,6 +142,10 @@ func (cmd Command) imageCommand(ctx context.Context, command string, args []stri
 			}
 			_, err = saveLayout(ctx, dir, "", []v1.Descriptor{namedDescriptor(d, target)})
 			return err
+		}
+	case "delete":
+		if all != (f.NArg() > 0) {
+			return cmd.removeImages(ctx, state, f.Args(), all, force)
 		}
 	case "save":
 		if f.NArg() > 0 {

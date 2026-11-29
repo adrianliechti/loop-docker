@@ -52,6 +52,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	buildArgs := f.StringArray("build-arg", nil, "Build argument NAME[=VALUE] (repeatable)")
 	target := f.String("target", "", "Build up to the named Dockerfile stage")
 	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default linux/arm64")
+	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
 	builder := f.String("builder", "unkernel", "BuildKit worker in the unkernel guest")
 	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
@@ -61,12 +62,16 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	for _, flag := range []string{"builder", "load", "no-cache", "output", "pull", "target"} {
 		_ = f.MarkHidden(flag)
 	}
-	f.Usage = func() { fmt.Fprintf(help, "Usage: %s build [OPTIONS] CONTEXT\n", name); f.PrintDefaults() }
+	f.Usage = func() { fmt.Fprintf(help, "Usage: %s build [OPTIONS] [CONTEXT]\n", name); f.PrintDefaults() }
 	if err := f.Parse(args); err != nil {
 		return b, err
 	}
-	if f.NArg() != 1 {
-		return b, errors.New("build requires one local context directory")
+	if f.NArg() > 1 {
+		return b, errors.New("build takes one local context directory, by default the current one")
+	}
+	context := "."
+	if f.NArg() == 1 {
+		context = f.Arg(0)
 	}
 	if *builder != "unkernel" {
 		return b, fmt.Errorf("unknown builder %q; the worker runs in unkernel", *builder)
@@ -75,7 +80,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		return b, errors.New("--push requires at least one --tag")
 	}
 	var err error
-	b.ContextDir, err = filepath.Abs(f.Arg(0))
+	b.ContextDir, err = filepath.Abs(context)
 	if err != nil {
 		return b, err
 	}
@@ -84,7 +89,15 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		return b, err
 	}
 	if !info.IsDir() {
-		return b, fmt.Errorf("context %q must be a directory", f.Arg(0))
+		return b, fmt.Errorf("context %q must be a directory", context)
+	}
+	if *file == "" {
+		// A context without a Dockerfile may name the same file Containerfile.
+		if _, err := os.Stat(filepath.Join(b.ContextDir, "Dockerfile")); os.IsNotExist(err) {
+			if other := filepath.Join(b.ContextDir, "Containerfile"); fileExists(other) {
+				*file = other
+			}
+		}
 	}
 	for _, t := range *tags {
 		tag, err := imageTag(t)
@@ -102,6 +115,9 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		}
 	}
 	var wanted []string
+	for _, arch := range *archs {
+		*platforms = append(*platforms, "linux/"+arch)
+	}
 	for _, p := range *platforms {
 		if p == "linux/arm64/v8" {
 			p = "linux/arm64"
@@ -116,9 +132,9 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	if len(wanted) == 0 {
 		wanted = []string{"linux/arm64"}
 	}
-	dockerfileDir := "/run/loop-context"
+	dockerfileDir := "/run/timmy-context"
 	if *file != "" {
-		dockerfileDir = "/run/loop-dockerfile"
+		dockerfileDir = "/run/timmy-dockerfile"
 		if *file == "-" {
 			b.Dockerfile, err = io.ReadAll(stdin)
 		} else {
@@ -140,7 +156,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 			return b, errors.New("Dockerfile is empty")
 		}
 	}
-	b.Build = []string{"build", "--frontend", "dockerfile.v0", "--progress", "plain", "--local", "context=/run/loop-context", "--local", "dockerfile=" + dockerfileDir, "--opt", "platform=" + strings.Join(wanted, ",")}
+	b.Build = []string{"build", "--frontend", "dockerfile.v0", "--progress", "plain", "--local", "context=/run/timmy-context", "--local", "dockerfile=" + dockerfileDir, "--opt", "platform=" + strings.Join(wanted, ",")}
 	for _, arg := range *buildArgs {
 		key, _, hasValue := strings.Cut(arg, "=")
 		if key == "" {
@@ -165,7 +181,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 		b.Build = append(b.Build, "--opt", "image-resolve-mode=pull")
 	}
 	// buildctl parses the exporter options as CSV, including the comma-separated tag list.
-	fields := []string{"type=oci", "tar=false", "dest=/run/loop-result"}
+	fields := []string{"type=oci", "tar=false", "dest=/run/timmy-result"}
 	if len(b.tags) > 0 {
 		fields = append(fields, "name="+strings.Join(b.tags, ","))
 	}
@@ -200,4 +216,9 @@ func archiveDest(s string) (string, error) {
 		return "", errors.New("--output expects type=oci,dest=FILE")
 	}
 	return filepath.Abs(dest)
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }

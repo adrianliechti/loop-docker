@@ -21,7 +21,7 @@ import (
 )
 
 func TestRunOptions(t *testing.T) {
-	o, err := parseRun([]string{"-p", "8080:80", "--publish", "127.0.0.1:5353:53/udp", "-v", "data:/data", "-v", "./config:/etc/config:ro", "app", "-p", "--flag"}, io.Discard, "loop-docker")
+	o, err := parseRun([]string{"-p", "8080:80", "--publish", "127.0.0.1:5353:53/udp", "-v", "data:/data", "-v", "./config:/etc/config:ro", "app", "-p", "--flag"}, io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,24 +29,24 @@ func TestRunOptions(t *testing.T) {
 		t.Fatalf("%+v", o)
 	}
 	for _, args := range [][]string{{"-p", "8080:65536", "app"}, {"-p", "host:80:80", "app"}, {"-p", "1:2/sctp", "app"}, {"-v", "foo:data", "app"}, {"-v", "foo:/data", "-v", "bar:/data", "app"}} {
-		if _, err := parseRun(args, io.Discard, "loop-docker"); err == nil {
+		if _, err := parseRun(args, io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
 }
 
 func TestRunEnvironment(t *testing.T) {
-	t.Setenv("LOOP_ENV_HOST", "from host")
-	t.Setenv("LOOP_ENV_EMPTY", "")
-	t.Setenv("LOOP_ENV_PRIVATE", "host only")
-	t.Setenv("LOOP_ENV_MISSING", "")
-	if err := os.Unsetenv("LOOP_ENV_MISSING"); err != nil {
+	t.Setenv("TIMMY_ENV_HOST", "from host")
+	t.Setenv("TIMMY_ENV_EMPTY", "")
+	t.Setenv("TIMMY_ENV_PRIVATE", "host only")
+	t.Setenv("TIMMY_ENV_MISSING", "")
+	if err := os.Unsetenv("TIMMY_ENV_MISSING"); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	base := filepath.Join(dir, "base.env")
 	local := filepath.Join(dir, "local.env")
-	if err := os.WriteFile(base, []byte("# settings\r\nFROM_FILE=first\r\nMODE=file\r\nLOOP_ENV_HOST\r\n"), 0600); err != nil {
+	if err := os.WriteFile(base, []byte("# settings\r\nFROM_FILE=first\r\nMODE=file\r\nTIMMY_ENV_HOST\r\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(local, []byte("FROM_FILE=second\n"), 0600); err != nil {
@@ -54,20 +54,20 @@ func TestRunEnvironment(t *testing.T) {
 	}
 	args := []string{
 		"-t", "-e", "MODE=first", "--env", "MODE=last, literal=$x",
-		"-eLOOP_ENV_EMPTY", "-e", "EMPTY=", "-e", "LOOP_ENV_MISSING",
+		"-eTIMMY_ENV_EMPTY", "-e", "EMPTY=", "-e", "TIMMY_ENV_MISSING",
 		"--env-file", base, "--env-file", local, "alpine", "env", "-e",
 	}
-	o, err := parseRun(args, io.Discard, "loop-docker")
+	o, err := parseRun(args, io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := v1.Config{Env: []string{"PATH=/bin", "MODE=image", "LOOP_ENV_EMPTY=image", "LOOP_ENV_MISSING=image", "KEEP=image"}}
+	c := v1.Config{Env: []string{"PATH=/bin", "MODE=image", "TIMMY_ENV_EMPTY=image", "TIMMY_ENV_MISSING=image", "KEEP=image"}}
 	spec, err := containerSpec(c, o, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := slices.Sorted(slices.Values(spec.Process.Env))
-	want := []string{"EMPTY=", "FROM_FILE=second", "KEEP=image", "LOOP_ENV_EMPTY=", "LOOP_ENV_HOST=from host", "MODE=last, literal=$x", "PATH=/bin", "TERM=xterm"}
+	want := []string{"EMPTY=", "FROM_FILE=second", "KEEP=image", "MODE=last, literal=$x", "PATH=/bin", "TERM=xterm", "TIMMY_ENV_EMPTY=", "TIMMY_ENV_HOST=from host"}
 	if !slices.Equal(got, want) || !slices.Equal(spec.Process.Args, []string{"env", "-e"}) {
 		t.Fatalf("container process got env %q and args %q", got, spec.Process.Args)
 	}
@@ -78,7 +78,7 @@ func TestRunEnvironment(t *testing.T) {
 
 func TestRunEnvironmentErrors(t *testing.T) {
 	for _, flags := range [][]string{{"-e", ""}, {"--env", "=value"}, {"-e", "KEY=a\x00b"}, {"--env-file", filepath.Join(t.TempDir(), "missing")}} {
-		if _, err := parseRun(append(flags, "app"), io.Discard, "loop-docker"); err == nil {
+		if _, err := parseRun(append(flags, "app"), io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted %q", flags)
 		}
 	}
@@ -87,7 +87,7 @@ func TestRunEnvironmentErrors(t *testing.T) {
 func TestRunInteractiveFlags(t *testing.T) {
 	for _, flags := range [][]string{{"-it"}, {"-ti"}, {"--interactive", "--tty"}} {
 		args := append(slices.Clone(flags), "--rm", "alpine", "-i")
-		o, err := parseRun(args, io.Discard, "loop-docker")
+		o, err := parseRun(args, io.Discard, "timmy")
 		if err != nil || !o.tty || !o.interactive || !slices.Equal(o.command, []string{"-i"}) {
 			t.Fatalf("parse %v: %+v (%v)", args, o, err)
 		}
@@ -153,7 +153,7 @@ func TestRunPullOnLocalMiss(t *testing.T) {
 	}
 	ref := name.MustParseReference(tag)
 	for _, s := range []string{tag, ref.Context().Digest(digest.String()).Name()} {
-		o, err := parseRun([]string{s}, io.Discard, "loop-docker")
+		o, err := parseRun([]string{s}, io.Discard, "timmy")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,7 +209,7 @@ func testGuestPublish(t *testing.T, tag string) {
 	}
 	udpAddr := udp.LocalAddr().String()
 	udp.Close()
-	o, err := parseRun([]string{"-p", tcpAddr + ":8042", "-p", udpAddr + ":8043/udp", tag, "/probe", "serve"}, io.Discard, "loop-docker")
+	o, err := parseRun([]string{"-p", tcpAddr + ":8042", "-p", udpAddr + ":8043/udp", tag, "/probe", "serve"}, io.Discard, "timmy")
 	if err != nil {
 		t.Fatal(err)
 	}

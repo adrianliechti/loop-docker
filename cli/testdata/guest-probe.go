@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"time"
 )
 
 func main() {
@@ -42,6 +43,10 @@ func main() {
 		fmt.Fprint(os.Stderr, " and stderr")
 	case "serve":
 		serve()
+	case "call":
+		for _, address := range os.Args[2:] {
+			call(address)
+		}
 	default:
 		panic("unknown probe command")
 	}
@@ -74,6 +79,28 @@ func serve() {
 		panic("unexpected UDP payload")
 	}
 	_, err = udp.WriteTo([]byte("pong"), addr)
+	check(err)
+}
+
+// call reaches the TCP server of another container by its name. Until that
+// server listens, a connection through the gateway is closed at once.
+func call(address string) {
+	var err error
+	for range 100 {
+		var conn net.Conn
+		var reply [4]byte
+		if conn, err = net.DialTimeout("tcp", address, 5*time.Second); err == nil {
+			if _, err = conn.Write([]byte("ping")); err == nil {
+				_, err = io.ReadFull(conn, reply[:])
+			}
+			conn.Close()
+		}
+		if err == nil {
+			fmt.Println(string(reply[:]), "from", address)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	check(err)
 }
 

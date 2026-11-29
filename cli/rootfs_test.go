@@ -49,7 +49,7 @@ func TestFlatRootfs(t *testing.T) {
 		used := old.Add(time.Duration(i) * time.Minute)
 		os.Chtimes(name, used, used)
 	}
-	stale, writing := filepath.Join(dir, ".loop-stale"), filepath.Join(dir, ".loop-writing")
+	stale, writing := filepath.Join(dir, ".timmy-stale"), filepath.Join(dir, ".timmy-writing")
 	os.WriteFile(stale, nil, 0600)
 	os.WriteFile(writing, nil, 0600)
 	os.Chtimes(stale, old, old)

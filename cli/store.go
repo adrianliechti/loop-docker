@@ -24,20 +24,20 @@ import (
 )
 
 func stateDir() (string, error) {
-	if p := os.Getenv("LOOP_DOCKER_HOME"); p != "" {
+	if p := os.Getenv("TIMMY_HOME"); p != "" {
 		return filepath.Abs(p)
 	}
 	p, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(p, ".loop", "docker"), nil
+	return filepath.Join(p, ".timmy"), nil
 }
 
 // Replace a completed file on the same filesystem. Existing tags and archives
 // remain readable while a build, download or export is still in progress.
 func writeAtomic(path string, write func(io.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".loop-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".timmy-*")
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,7 @@ func pruneRootfs(dir, keep string) {
 		}
 		path := filepath.Join(dir, entry.Name())
 		switch {
-		case strings.HasPrefix(entry.Name(), ".loop-"):
+		case strings.HasPrefix(entry.Name(), ".timmy-"):
 			// A run that started within the hour may still be writing it.
 			if time.Since(info.ModTime()) > time.Hour {
 				os.Remove(path)
@@ -115,7 +115,11 @@ func pruneRootfs(dir, keep string) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].used.After(files[j].used) })
 	for i := rootfsCacheEntries - 1; i < len(files); i++ {
-		os.Remove(files[i].path)
+		// A run that used an image within the minute may not have opened its
+		// file yet. The services of a project start at the same time.
+		if time.Since(files[i].used) > time.Minute {
+			os.Remove(files[i].path)
+		}
 	}
 }
 
@@ -124,16 +128,9 @@ const imageName = "io.containerd.image.name"
 // Save immutable blobs first, then commit all tag changes in a single rename.
 // Each build has a private export directory so failed solves cannot retag images.
 func saveLayout(ctx context.Context, dir, result string, incoming []v1.Descriptor) (v1.ImageIndex, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	lock := flock.New(filepath.Join(dir, "index.lock"))
-	locked, err := lock.TryLockContext(ctx, 25*time.Millisecond)
+	lock, err := lockStore(ctx, dir)
 	if err != nil {
 		return nil, err
-	}
-	if !locked {
-		return nil, errors.New("could not lock the image store")
 	}
 	defer lock.Close()
 	idx, err := openStore(dir)
@@ -152,6 +149,13 @@ func saveLayout(ctx context.Context, dir, result string, incoming []v1.Descripto
 			}
 		}
 	}
+	// A new name for an image that is already here brings no blobs. The image
+	// may have been removed since the caller found it in the catalog.
+	for _, d := range incoming {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(blobName(d.Digest)))); err != nil {
+			return nil, fmt.Errorf("%w: %s", errNoImage, d.Digest)
+		}
+	}
 	for _, next := range incoming {
 		current.Manifests = slices.DeleteFunc(current.Manifests, func(old v1.Descriptor) bool {
 			return old.Annotations[imageName] == next.Annotations[imageName] &&
@@ -165,10 +169,31 @@ func saveLayout(ctx context.Context, dir, result string, incoming []v1.Descripto
 	}); err != nil {
 		return nil, err
 	}
-	if err := writeAtomic(filepath.Join(dir, "index.json"), func(w io.Writer) error { return json.NewEncoder(w).Encode(current) }); err != nil {
+	if err := writeCatalog(dir, current); err != nil {
 		return nil, err
 	}
 	return layout.ImageIndexFromPath(dir)
+}
+
+func writeCatalog(dir string, catalog *v1.IndexManifest) error {
+	return writeAtomic(filepath.Join(dir, "index.json"), func(w io.Writer) error { return json.NewEncoder(w).Encode(catalog) })
+}
+
+// lockStore serializes changes to the catalog and to the blobs it names.
+// Readers take no lock: a blob never changes, and the catalog is replaced whole.
+func lockStore(ctx context.Context, dir string) (*flock.Flock, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	lock := flock.New(filepath.Join(dir, "index.lock"))
+	locked, err := lock.TryLockContext(ctx, 25*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if !locked {
+		return nil, errors.New("could not lock the image store")
+	}
+	return lock, nil
 }
 
 func openStore(dir string) (v1.ImageIndex, error) {
@@ -262,11 +287,9 @@ func resultDescriptor(dir string) (v1.ImageIndex, v1.Descriptor, error) {
 	return idx, desc, nil
 }
 
-func (cmd Command) pushSaved(ctx context.Context, tag string) error {
-	state, err := stateDir()
-	if err != nil {
-		return err
-	}
+// pushSaved publishes a local tag: all of the image that is in the store, or
+// with platform only that variant of it.
+func (cmd Command) pushSaved(ctx context.Context, state, tag string, platform *v1.Platform) error {
 	idx, err := layout.ImageIndexFromPath(filepath.Join(state, "images"))
 	if err == nil {
 		manifest, err := idx.IndexManifest()
@@ -275,7 +298,12 @@ func (cmd Command) pushSaved(ctx context.Context, tag string) error {
 		}
 		for _, desc := range manifest.Manifests {
 			if desc.Annotations[imageName] == tag {
-				add, err := cachedArtifact(idx, desc)
+				var add cachedImage
+				if platform != nil {
+					add, err = platformImage(idx, desc, *platform, "")
+				} else {
+					add, err = cachedArtifact(idx, desc)
+				}
 				if err != nil {
 					return err
 				}
@@ -305,7 +333,7 @@ func (cmd Command) pushSaved(ctx context.Context, tag string) error {
 		return fmt.Errorf("another operation is using %s", state)
 	}
 	defer lock.Close()
-	f, err := os.CreateTemp("", "loop-legacy-*.tar")
+	f, err := os.CreateTemp("", "timmy-legacy-*.tar")
 	if err != nil {
 		return err
 	}

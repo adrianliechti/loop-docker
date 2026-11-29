@@ -5,38 +5,48 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adrianliechti/loop-docker/cli"
+	"github.com/adrianliechti/timmy/cli"
 )
 
 func TestEmbeddedCommandHelp(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	cmd := cli.Command{Name: "mytool docker", Stdout: &stdout, Stderr: &stderr}
+	cmd := cli.Command{Name: "mytool container", Stdout: &stdout, Stderr: &stderr}
 	for _, tc := range []struct {
 		args  []string
 		usage string
 	}{
-		{[]string{"help"}, "mytool docker build"},
-		{[]string{"build", "--help"}, "mytool docker build"},
-		{[]string{"run", "--help"}, "mytool docker run"},
-		{[]string{"login", "--help"}, "mytool docker login"},
-		{[]string{"push", "--help"}, "mytool docker push"},
-		{[]string{"container", "run", "--help"}, "mytool docker container run"},
-		{[]string{"image", "build", "--help"}, "mytool docker image build"},
-		{[]string{"builder", "build", "--help"}, "mytool docker builder build"},
-		{[]string{"buildx", "build", "--help"}, "mytool docker buildx build"},
-		{[]string{"buildx", "b", "--help"}, "mytool docker buildx build"},
+		{[]string{"help"}, "Usage: mytool container COMMAND"},
+		{[]string{"build", "--help"}, "mytool container build [OPTIONS] [CONTEXT]"},
+		{[]string{"run", "--help"}, "mytool container run [OPTIONS] IMAGE"},
+		{[]string{"image"}, "Usage: mytool container image COMMAND"},
+		{[]string{"i", "--help"}, "Usage: mytool container image COMMAND"},
+		{[]string{"image", "pull", "--help"}, "mytool container image pull [OPTIONS] REFERENCE"},
+		{[]string{"image", "ls", "--help"}, "mytool container image list [OPTIONS]"},
+		{[]string{"image", "rm", "--help"}, "mytool container image delete [OPTIONS] [IMAGE...]"},
+		{[]string{"registry", "--help"}, "mytool container registry login"},
+		{[]string{"r", "login", "--help"}, "mytool container registry login [OPTIONS]"},
+		{[]string{"compose", "--help"}, "Usage: mytool container compose [OPTIONS] COMMAND"},
+		{[]string{"compose", "run", "--help"}, "mytool container compose run [OPTIONS] [SERVICE...]"},
+		{[]string{"compose", "-f", "missing.yaml", "images", "--help"}, "mytool container compose images"},
 	} {
 		stdout.Reset()
 		if err := cmd.Run(t.Context(), tc.args); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(stdout.String(), tc.usage) || strings.Contains(stdout.String(), "loop-docker ") || stderr.Len() != 0 {
+		if !strings.Contains(stdout.String(), tc.usage) || strings.Contains(stdout.String(), "timmy") || stderr.Len() != 0 {
 			t.Errorf("help for %v: stdout %q, stderr %q", tc.args, &stdout, &stderr)
 		}
 	}
 	stdout.Reset()
-	if err := cmd.Run(t.Context(), []string{"unknown"}); err == nil || !strings.Contains(err.Error(), "mytool docker") {
-		t.Errorf("unexpected error: %v", err)
+	// Commands that have moved say where to.
+	for args, want := range map[string]string{
+		"unknown": "mytool container COMMAND", "pull alpine": "mytool container image pull", "rmi alpine": "mytool container image delete",
+		"login": "mytool container registry login", "image prune": "mytool container image COMMAND", "registry logout": "mytool container registry login",
+		"compose up": "mytool container compose run", "compose down": "run, build, pull, images or config",
+	} {
+		if err := cmd.Run(t.Context(), strings.Fields(args)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: unexpected error: %v", args, err)
+		}
 	}
 	if stdout.Len() != 0 || stderr.Len() != 0 {
 		t.Error("expected the error to be returned to the parent")
