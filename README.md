@@ -88,13 +88,36 @@ volumes:
   data:
 ```
 
+A service finds its `configs` and `secrets` as files that it can read but not change: a config at `/NAME` and a secret at `/run/secrets/NAME`, unless it names another `target`.
+
+```yaml
+services:
+  app:
+    build: .
+    configs:
+      - source: settings
+        target: /etc/app/settings.ini
+    secrets:
+      - token
+configs:
+  settings:
+    content: |
+      debug=${DEBUG:-false}
+secrets:
+  token:
+    environment: API_TOKEN
+```
+
+One with `content`, or with the value of a variable named by `environment`, belongs to the user of the container and can be read by all, unless the service gives it a `uid`, `gid` or `mode`. It is kept in memory and never written to a disk. One from a `file` is mounted from the host and keeps the mode that it has there. Variables are replaced in `content` as in the rest of the Compose file, and `$$` is a dollar sign.
+
 What differs from Docker Compose:
 
 - There is no detached mode, and no command to list, stop or enter the services of a running project.
 - Services share no network. Only the TCP ports that a service declares are forwarded to it from the others, and no UDP.
 - A connection to a declared port of a service that does not listen yet is accepted and then closed, instead of refused.
 - Health checks do not run. A service that waits for another to be healthy starts as soon as that one has started.
-- Each service runs once: `scale` and `deploy` are ignored, as are `secrets`, `configs`, `network_mode`, `privileged`, `cap_add` and `devices`.
+- Each service runs once: `scale` and `deploy` are ignored, as are `network_mode`, `privileged`, `cap_add` and `devices`.
+- A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
 
 Named volumes are directories below `volumes` in the storage directory, named after the project and the volume. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
 

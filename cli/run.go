@@ -30,11 +30,12 @@ type runOptions struct {
 	ports               []publishedPort
 	volumes             []volume
 
-	// The rest is for a service of compose up. It has no flag of run.
-	hostname string    // The default is "timmy".
-	hosts    []string  // Lines for the container's /etc/hosts.
-	forwards []forward // The other services, as this one reaches them.
-	started  func()    // Called when the container's process exists.
+	// The rest is for a service of compose run. It has no flag of run.
+	hostname string          // The default is "timmy".
+	hosts    []string        // Lines for the container's /etc/hosts.
+	files    []containerFile // Its configs and secrets that are not files of the host.
+	forwards []forward       // The other services, as this one reaches them.
+	started  func()          // Called when the container's process exists.
 	// Called with the network of the guest when it has one, so that other
 	// services can reach it, and with nil when it is gone.
 	attached func(*unkernel.Network)
@@ -54,6 +55,14 @@ type forward struct {
 type publishedPort struct {
 	protocol, address string
 	guest             uint16
+}
+
+// A containerFile is a file that the container can read but not change, with
+// content that is given rather than found on the host.
+type containerFile struct {
+	target, content string
+	mode            uint32
+	uid, gid        int64 // The owner, or -1 for the one that the container runs as.
 }
 type volume struct {
 	source, target  string

@@ -18,6 +18,7 @@ import (
 
 	"github.com/adrianliechti/go-unkernel"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
 // composeProject writes a Compose file and the files beside it into a new
@@ -163,7 +164,7 @@ func TestComposeProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := serviceOptions(project, project.Services["web"], image, platform)
+	o, _, err := serviceOptions(project, project.Services["web"], image, platform)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +201,7 @@ func TestComposeProject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := serviceOptions(project, project.Services["bad"], "alpine", platform); err == nil {
+		if _, _, err := serviceOptions(project, project.Services["bad"], "alpine", platform); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
 	}
@@ -215,6 +216,116 @@ func TestComposeProject(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(state); len(entries) > 1 {
 		t.Fatalf("a run that never started left files behind: %v", entries)
+	}
+}
+
+// A config or a secret with content of its own is a file of the container,
+// and one from a file of the host is mounted from there.
+func TestServiceFiles(t *testing.T) {
+	const file = `
+services:
+  app:
+    image: app
+    volumes:
+      - ./data:/data
+    configs:
+      - inline
+      - source: variable
+        target: /etc/app/variable
+        uid: "103"
+        gid: "104"
+        mode: 0440
+      - source: file
+        target: etc/app/file
+        mode: 0400
+    secrets:
+      - token
+      - source: key
+        target: tls/key
+        uid: "103"
+configs:
+  inline:
+    content: |
+      debug=${DEBUG}
+      project=${COMPOSE_PROJECT_NAME}
+      literal=$${DEBUG}
+  variable:
+    environment: SETTINGS
+  file:
+    file: ./app.conf
+secrets:
+  token:
+    environment: TOKEN
+  key:
+    file: ./key.pem
+`
+	dir := composeProject(t, map[string]string{"compose.yaml": file, ".env": "DEBUG=on\n", "app.conf": "from a file\n", "key.pem": "private\n"})
+	t.Setenv("SETTINGS", "from the environment")
+	t.Setenv("TOKEN", "")
+	project, err := composeSource{}.load(t.Context(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, warnings, err := serviceOptions(project, project.Services["app"], "app", v1.Platform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []containerFile{
+		{target: "/inline", content: "debug=on\nproject=demo\nliteral=${DEBUG}\n", mode: 0444, uid: -1, gid: -1},
+		{target: "/etc/app/variable", content: "from the environment", mode: 0440, uid: 103, gid: 104},
+		// A variable that is set and empty makes an empty file.
+		{target: "/run/secrets/token", mode: 0444, uid: -1, gid: -1},
+	}
+	if !slices.Equal(o.files, files) {
+		t.Fatalf("files:\n got %+v\nwant %+v", o.files, files)
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && o.volumes[0].source != filepath.Join(dir, "data") {
+		dir = resolved
+	}
+	volumes := []volume{
+		{source: filepath.Join(dir, "data"), target: "/data"},
+		{source: filepath.Join(dir, "app.conf"), target: "/etc/app/file", readonly: true},
+		{source: filepath.Join(dir, "key.pem"), target: "/run/secrets/tls/key", readonly: true},
+	}
+	if !slices.Equal(o.volumes, volumes) {
+		t.Fatalf("volumes:\n got %+v\nwant %+v", o.volumes, volumes)
+	}
+	if len(warnings) != 2 || !strings.HasPrefix(warnings[0], "config file is mounted from its file") || !strings.HasPrefix(warnings[1], "secret key is mounted from its file") {
+		t.Fatalf("warnings: %q", warnings)
+	}
+	// The guest gives each file its owner: the one that the service names,
+	// or else the user of the container.
+	spec := &specs.Spec{Process: &specs.Process{User: specs.User{UID: 1000, GID: 2000}}}
+	init, setup := map[string][]byte{}, &strings.Builder{}
+	mountFiles(o.files, init, spec, setup)
+	if got := setup.String(); got != "install -D -m 0444 -o 1000 -g 2000 /run/kw-lower/timmy-file-0 /run/timmy-files/0\n"+
+		"install -D -m 0440 -o 103 -g 104 /run/kw-lower/timmy-file-1 /run/timmy-files/1\n"+
+		"install -D -m 0444 -o 1000 -g 2000 /run/kw-lower/timmy-file-2 /run/timmy-files/2\n" {
+		t.Fatalf("setup: %q", got)
+	}
+	if string(init["timmy-file-1"]) != "from the environment" || len(init) != 3 || len(spec.Mounts) != 3 ||
+		spec.Mounts[1].Destination != "/etc/app/variable" || spec.Mounts[1].Source != "/run/timmy-files/1" || !slices.Contains(spec.Mounts[1].Options, "ro") {
+		t.Fatalf("mounts: %+v, files %q", spec.Mounts, init)
+	}
+
+	for _, tc := range []struct{ service, top, want string }{
+		{"configs: [gone]", "configs:\n  gone:\n    file: ./gone.conf", "config gone: "},
+		{"configs: [unset]", "configs:\n  unset:\n    environment: TIMMY_TEST_UNSET", "config unset: the variable TIMMY_TEST_UNSET is not set"},
+		{"secrets: [unset]", "secrets:\n  unset:\n    environment: TIMMY_TEST_UNSET", "secret unset: the variable TIMMY_TEST_UNSET is not set"},
+		{"configs: [outside]", "configs:\n  outside:\n    external: true", "config outside: it is external"},
+		{"configs: [{source: a, uid: root}]", "configs:\n  a:\n    content: a", `config a: the owner "root" is not a number`},
+		// Of two configs with one target, the loader keeps the last.
+		{"configs: [{source: a, target: /run/secrets/b}]\n    secrets: [b]", "configs:\n  a:\n    content: a\nsecrets:\n  b:\n    environment: HOME", `secret b: invalid or repeated mount target "/run/secrets/b"`},
+		{`volumes: ["./data:/run/secrets/a"]` + "\n    secrets: [a]", "secrets:\n  a:\n    environment: HOME", `secret a: invalid or repeated mount target "/run/secrets/a"`},
+	} {
+		composeProject(t, map[string]string{"compose.yaml": "services:\n  bad:\n    image: alpine\n    " + tc.service + "\n" + tc.top + "\n"})
+		project, err := composeSource{}.load(t.Context(), nil, true)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.service, err)
+		}
+		if _, _, err := serviceOptions(project, project.Services["bad"], "alpine", v1.Platform{}); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %s", tc.service, err, tc.want)
+		}
 	}
 }
 
@@ -555,11 +666,12 @@ func TestServiceLog(t *testing.T) {
 	}
 }
 
-// Three services in guests of their own. One reaches the other two by their
-// names, on the port that both of them use, and the run ends with its status
-// once the servers have stopped.
+// Services in guests of their own. One reaches two others by their names, on
+// the port that both of them use, and the run ends with its status once the
+// servers have stopped. Before that, one that is not root reads its configs
+// and secrets.
 func testGuestCompose(t *testing.T, tag string) {
-	composeProject(t, map[string]string{"compose.yaml": `
+	dir := composeProject(t, map[string]string{"key.pem": "from a file\n", "compose.yaml": `
 services:
   server:
     image: ` + tag + `
@@ -569,16 +681,61 @@ services:
     image: ` + tag + `
     command: ["/probe", "serve"]
     expose: ["8042"]
+  files:
+    image: ` + tag + `
+    user: "1000:1000"
+    command: ["/probe", "files", "/app.conf", "/etc/app/token", "/run/secrets/key", "/run/secrets/pem"]
+    configs:
+      - app.conf
+      - source: token
+        target: /etc/app/token
+        uid: "7"
+        gid: "1000"
+        mode: 0440
+    secrets: [key, pem]
   client:
     image: ` + tag + `
-    depends_on: [server, other]
+    depends_on:
+      server:
+        condition: service_started
+      other:
+        condition: service_started
+      files:
+        condition: service_completed_successfully
     command: ["/probe", "call", "server:8042", "other:8042"]
+configs:
+  app.conf:
+    content: |
+      name=${COMPOSE_PROJECT_NAME}
+  token:
+    environment: TIMMY_TEST_TOKEN
+secrets:
+  key:
+    environment: TIMMY_TEST_KEY
+  pem:
+    file: ./key.pem
 `})
+	t.Setenv("TIMMY_TEST_TOKEN", "from a variable")
+	t.Setenv("TIMMY_TEST_KEY", "it's $HOME")
+	// Others can read the file on the host, and so in the container.
+	if err := os.Chmod(filepath.Join(dir, "key.pem"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	var stdout, stderr bytes.Buffer
 	err := (Command{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), []string{"compose", "run", "--exit-code-from", "client", "--timeout", "5"})
 	if err != nil || strings.Count(stdout.String(), "| listening\n") != 2 ||
 		!strings.Contains(stdout.String(), "client | pong from server:8042\nclient | pong from other:8042\n") ||
 		!strings.Contains(stderr.String(), "client exited with code 0\nStopping the other services\n") {
 		t.Fatalf("%v: stdout %q, stderr %q", err, &stdout, &stderr)
+	}
+	// A file belongs to the user of the container unless the service names
+	// another, and one from the host is as it is there.
+	files := `files  | /app.conf 0444 1000:1000 "name=demo\n"
+files  | /etc/app/token 0440 7:1000 "from a variable"
+files  | /run/secrets/key 0444 1000:1000 "it's $HOME"
+files  | /run/secrets/pem 0644 0:0 "from a file\n"
+`
+	if !strings.Contains(stdout.String(), files) {
+		t.Fatalf("configs and secrets: stdout %q, stderr %q", &stdout, &stderr)
 	}
 }

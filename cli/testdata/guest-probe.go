@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -43,6 +44,20 @@ func main() {
 		fmt.Fprint(os.Stderr, " and stderr")
 	case "serve":
 		serve()
+	case "files":
+		// What the container sees of its configs and secrets, none of which
+		// it may change.
+		for _, name := range os.Args[2:] {
+			info, err := os.Stat(name)
+			check(err)
+			data, err := os.ReadFile(name)
+			check(err)
+			if os.WriteFile(name, nil, 0644) == nil {
+				panic("wrote to " + name)
+			}
+			owner := info.Sys().(*syscall.Stat_t)
+			fmt.Printf("%s %04o %d:%d %q\n", name, info.Mode().Perm(), owner.Uid, owner.Gid, data)
+		}
 	case "call":
 		for _, address := range os.Args[2:] {
 			call(address)

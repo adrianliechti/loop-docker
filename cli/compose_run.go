@@ -107,8 +107,12 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		if err != nil {
 			return err
 		}
-		if s.options, err = serviceOptions(project, s.config, image, platform); err != nil {
+		var warnings []string
+		if s.options, warnings, err = serviceOptions(project, s.config, image, platform); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(cmd.Stderr, "Service %s: %s\n", name, warning)
 		}
 		s.options.stopGrace = 10 * time.Second
 		if o.grace != nil {
@@ -131,9 +135,9 @@ func (cmd Command) composeRun(ctx context.Context, source composeSource, args []
 		s.ports = servicePorts(s.config, config.Config.ExposedPorts)
 		s.out = Command{Name: cmd.Name, Stdin: cmd.Stdin, Stdout: run.log.writer(name, i, false), Stderr: run.log.writer(name, i, true)}
 		if ignored := unsupported(map[string]bool{
-			"cap_add": len(s.config.CapAdd) > 0, "configs": len(s.config.Configs) > 0, "devices": len(s.config.Devices) > 0,
+			"cap_add": len(s.config.CapAdd) > 0, "devices": len(s.config.Devices) > 0,
 			"network_mode": s.config.NetworkMode != "" && s.config.NetworkMode != "bridge", "privileged": s.config.Privileged,
-			"scale": s.config.Scale != nil && *s.config.Scale > 1, "secrets": len(s.config.Secrets) > 0,
+			"scale": s.config.Scale != nil && *s.config.Scale > 1,
 		}); ignored != "" {
 			fmt.Fprintf(cmd.Stderr, "Service %s: ignoring %s\n", name, ignored)
 		}
@@ -202,8 +206,9 @@ func (cmd Command) ensureImage(ctx context.Context, state string, project *types
 	return local("never")
 }
 
-// serviceOptions translates a service into the options of a run.
-func serviceOptions(project *types.Project, s types.ServiceConfig, image string, platform v1.Platform) (runOptions, error) {
+// serviceOptions translates a service into the options of a run. It also
+// returns what it could not make of the service's configs and secrets.
+func serviceOptions(project *types.Project, s types.ServiceConfig, image string, platform v1.Platform) (runOptions, []string, error) {
 	o := runOptions{
 		image: image, pull: "never", platform: platform, tty: s.Tty,
 		workdir: s.WorkingDir, user: s.User, command: s.Command,
@@ -213,7 +218,7 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		o.entrypoint = s.Entrypoint
 	}
 	if o.workdir != "" && !path.IsAbs(o.workdir) {
-		return o, errors.New("working_dir requires an absolute Linux path")
+		return o, nil, errors.New("working_dir requires an absolute Linux path")
 	}
 	for _, name := range slices.Sorted(maps.Keys(s.Environment)) {
 		// A variable without a value that the environment does not have is unset.
@@ -225,7 +230,7 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		protocol := cmp.Or(p.Protocol, "tcp")
 		published, err := strconv.ParseUint(cmp.Or(p.Published, "0"), 10, 16)
 		if err != nil || p.Target == 0 || p.Target > 65535 || (protocol != "tcp" && protocol != "udp") {
-			return o, fmt.Errorf("unsupported port %s:%d/%s, publish one host port for one container port", p.Published, p.Target, protocol)
+			return o, nil, fmt.Errorf("unsupported port %s:%d/%s, publish one host port for one container port", p.Published, p.Target, protocol)
 		}
 		address := net.JoinHostPort(cmp.Or(p.HostIP, "0.0.0.0"), strconv.FormatUint(published, 10))
 		o.ports = append(o.ports, publishedPort{protocol, address, uint16(p.Target)})
@@ -240,18 +245,95 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		case mount.Type == types.VolumeTypeVolume:
 			v.named, v.source = true, cmp.Or(project.Volumes[mount.Source].Name, mount.Source)
 			if !volumeName.MatchString(v.source) || !filepath.IsLocal(v.source) {
-				return o, fmt.Errorf("unsupported volume name %q", v.source)
+				return o, nil, fmt.Errorf("unsupported volume name %q", v.source)
 			}
 		case mount.Type != types.VolumeTypeBind:
-			return o, fmt.Errorf("unsupported %s mount at %s", mount.Type, mount.Target)
+			return o, nil, fmt.Errorf("unsupported %s mount at %s", mount.Type, mount.Target)
 		}
 		if !path.IsAbs(mount.Target) || v.target == "/" || targets[v.target] {
-			return o, fmt.Errorf("invalid or repeated mount target %q", mount.Target)
+			return o, nil, fmt.Errorf("invalid or repeated mount target %q", mount.Target)
 		}
 		targets[v.target] = true
 		o.volumes = append(o.volumes, v)
 	}
-	return o, nil
+	warnings, err := serviceFiles(project, s, &o, targets)
+	return o, warnings, err
+}
+
+// serviceFiles adds the configs and secrets of a service to its options: a
+// config is a file at the root and a secret one in /run/secrets, unless the
+// service says where. What the Compose file or a variable of the environment
+// holds becomes a file of the container, readable by all and owned by its
+// user unless the service says otherwise. A file of the host is mounted as it
+// is, like a volume, which is also what Docker Compose does. It returns what
+// the service asks for in vain.
+func serviceFiles(project *types.Project, s types.ServiceConfig, o *runOptions, targets map[string]bool) (warnings []string, err error) {
+	type entry struct {
+		kind, dir string
+		ref       types.FileReferenceConfig
+		from      types.FileObjectConfig
+	}
+	var entries []entry
+	for _, c := range s.Configs {
+		entries = append(entries, entry{"config", "/", types.FileReferenceConfig(c), types.FileObjectConfig(project.Configs[c.Source])})
+	}
+	for _, c := range s.Secrets {
+		entries = append(entries, entry{"secret", "/run/secrets/", types.FileReferenceConfig(c), types.FileObjectConfig(project.Secrets[c.Source])})
+	}
+	for _, e := range entries {
+		ref, from := e.ref, e.from
+		fail := func(format string, args ...any) ([]string, error) {
+			return nil, fmt.Errorf(e.kind+" "+ref.Source+": "+format, args...)
+		}
+		target := cmp.Or(ref.Target, ref.Source)
+		if !path.IsAbs(target) {
+			target = e.dir + target
+		}
+		if target = path.Clean(target); target == "/" || targets[target] {
+			return fail("invalid or repeated mount target %q", target)
+		}
+		targets[target] = true
+		content, given := from.Content, from.Content != ""
+		if from.Environment != "" {
+			if content, given = project.Environment[from.Environment]; !given {
+				return fail("the variable %s is not set", from.Environment)
+			}
+		}
+		switch {
+		case bool(from.External) || from.Driver != "" || from.TemplateDriver != "":
+			return fail("it is external or has a driver, which is not supported")
+		case given:
+			f := containerFile{target: target, content: content, mode: 0444, uid: -1, gid: -1}
+			if ref.Mode != nil {
+				f.mode = uint32(*ref.Mode) & 0777
+			}
+			for _, id := range []struct {
+				text string
+				to   *int64
+			}{{ref.UID, &f.uid}, {ref.GID, &f.gid}} {
+				if id.text == "" {
+					continue
+				}
+				n, err := strconv.ParseUint(id.text, 10, 32)
+				if err != nil {
+					return fail("the owner %q is not a number", id.text)
+				}
+				*id.to = int64(n)
+			}
+			o.files = append(o.files, f)
+		case from.File == "":
+			return fail("it has no file, variable or content")
+		default:
+			if _, err := os.Stat(from.File); err != nil {
+				return fail("%w", err)
+			}
+			if ref.UID != "" || ref.GID != "" || ref.Mode != nil {
+				warnings = append(warnings, fmt.Sprintf("%s %s is mounted from its file, which keeps its owner and mode", e.kind, ref.Source))
+			}
+			o.volumes = append(o.volumes, volume{source: from.File, target: target, readonly: true})
+		}
+	}
+	return warnings, nil
 }
 
 // servicePorts returns the TCP ports on which other services reach s: the

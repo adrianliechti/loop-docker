@@ -151,6 +151,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	if err != nil {
 		return err
 	}
+	mountFiles(o.files, files, spec, &setup)
 	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
 		return err
 	}
@@ -405,6 +406,25 @@ func (s *guestServices) start(serve func(net.Conn) error) (string, <-chan error,
 		done <- serve(c)
 	}()
 	return port, done, nil
+}
+
+// mountFiles gives the container files with content of their own. They come
+// with the guest's first file system and stay in its memory, so that a secret
+// is never written to a disk. mountVolumes puts the mounts in order.
+func mountFiles(files []containerFile, init map[string][]byte, spec *specs.Spec, setup *strings.Builder) {
+	for i, f := range files {
+		name, source := fmt.Sprintf("timmy-file-%d", i), fmt.Sprintf("/run/timmy-files/%d", i)
+		init[name] = []byte(f.content)
+		uid, gid := int64(spec.Process.User.UID), int64(spec.Process.User.GID)
+		if f.uid >= 0 {
+			uid = f.uid
+		}
+		if f.gid >= 0 {
+			gid = f.gid
+		}
+		fmt.Fprintf(setup, "install -D -m %04o -o %d -g %d /run/kw-lower/%s %s\n", f.mode, uid, gid, name, source)
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: f.target, Type: "bind", Source: source, Options: []string{"bind", "nosuid", "nodev", "ro"}})
+	}
 }
 
 func (services *guestServices) mountVolumes(state string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
