@@ -42,6 +42,9 @@ func TestBuildOptions(t *testing.T) {
 		!slices.Contains(b.Build, "build-arg:MESSAGE=value with spaces") || !slices.Contains(b.Build, "platform=linux/amd64,linux/arm64") {
 		t.Fatalf("unexpected build: %+v", b)
 	}
+	if _, err := parseBuild([]string{"--builder", "roomette", dir}, nil, io.Discard, "timmy"); err != nil {
+		t.Fatal(err)
+	}
 	for _, args := range [][]string{{"--push", dir}, {"--builder", "external-worker", dir}, {"--platform", "windows/amd64", dir}, {"-t", "bad tag", dir}, {"-o", "type=oci", dir}} {
 		if _, err := parseBuild(args, nil, io.Discard, "timmy"); err == nil {
 			t.Errorf("accepted invalid build options %v", args)
@@ -126,7 +129,7 @@ func TestPushArchive(t *testing.T) {
 
 func TestGuestBuildAndPush(t *testing.T) {
 	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
-		t.Skip("set TIMMY_TEST_GUEST=1 to boot unkernel")
+		t.Skip("set TIMMY_TEST_GUEST=1 to boot Roomette")
 	}
 	testRegistry(t)
 	if os.Getenv("TIMMY_HOME") == "" {

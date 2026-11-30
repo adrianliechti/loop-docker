@@ -53,7 +53,7 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	target := f.String("target", "", "Build up to the named Dockerfile stage")
 	platforms := f.StringSlice("platform", nil, "Target platforms (linux/arm64, linux/amd64), default linux/arm64")
 	archs := f.StringArrayP("arch", "a", nil, "Target architecture alone (arm64 or amd64, repeatable)")
-	builder := f.String("builder", "unkernel", "BuildKit worker in the unkernel guest")
+	builder := f.String("builder", "roomette", "BuildKit worker in the Roomette guest")
 	output := f.StringP("output", "o", "", "Export an OCI archive, e.g. type=oci,dest=image.tar")
 	f.BoolVar(&b.load, "load", false, "Import the finished archive into a host Docker engine")
 	noCache := f.Bool("no-cache", false, "Build without cached layers")
@@ -73,8 +73,8 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	if f.NArg() == 1 {
 		context = f.Arg(0)
 	}
-	if *builder != "unkernel" {
-		return b, fmt.Errorf("unknown builder %q; the worker runs in unkernel", *builder)
+	if *builder != "roomette" {
+		return b, fmt.Errorf("unknown builder %q (available builder: roomette)", *builder)
 	}
 	if b.push && len(*tags) == 0 {
 		return b, errors.New("--push requires at least one --tag")

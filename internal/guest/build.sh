@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds cli/assets/guest.erofs, the root file system of the unkernel guest:
+# Builds cli/assets/guest.erofs, the root file system of the Roomette guest:
 # Alpine with bash, curl and GNU tar, plus BuildKit and crun. Run it as root
 # in a linux/arm64 debian:trixie-slim container with the output directory
 # mounted at /out, as `task guest:build` does. Debian is only the build host.

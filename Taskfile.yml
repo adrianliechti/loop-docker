@@ -1,14 +1,32 @@
 version: '3'
 
 tasks:
-  unkernel:download:
-    desc: Update go-unkernel, then rebuild the CLI
+  roomette:local:
+    desc: Build Timmy with the local Roomette module
     cmds:
-      # A checkout of go-unkernel beside this one may stand in for the release.
-      - go mod edit -dropreplace github.com/adrianliechti/go-unkernel
+      - |
+        export GOWORK="{{.TASKFILE_DIR}}/go.work"
+        if [ ! -f "$GOWORK" ]; then
+          go work init . ../roomette
+        elif [ -d ../roomette ]; then
+          go work use . ../roomette
+        fi
+        if [ "$(go list -m github.com/adrianliechti/roomette)" != github.com/adrianliechti/roomette ]; then
+          echo "Add your Roomette checkout to go.work with go work use" >&2
+          exit 1
+        fi
+        go build .
+
+  roomette:download:
+    desc: Update Roomette, then rebuild the CLI
+    env:
+      GOWORK: "off"
+    cmds:
+      # A checkout of Roomette beside this one may stand in for the release.
+      - go mod edit -dropreplace github.com/adrianliechti/roomette
       # Ask the repository itself: for a while after a push, the module proxy
       # still answers with the commit before it.
-      - GOPROXY=direct go get github.com/adrianliechti/go-unkernel@latest
+      - GOPROXY=direct go get github.com/adrianliechti/roomette@latest
       - go build .
 
   guest:build:

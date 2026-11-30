@@ -3,7 +3,7 @@ module github.com/adrianliechti/timmy
 go 1.26.11
 
 require (
-	github.com/adrianliechti/go-unkernel v0.0.0-20261129182506-9dbf0440bcf6
+	github.com/adrianliechti/roomette v0.0.0-20261130194151-7ef16fa9b862
 	github.com/compose-spec/compose-go/v2 v2.17.0
 	github.com/containerd/console v1.0.5
 	github.com/distribution/reference v0.6.0
@@ -42,6 +42,7 @@ require (
 	github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701 // indirect
 	github.com/xhit/go-str2duration/v2 v2.1.0 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
+	golang.org/x/arch v0.28.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/exp v0.0.0-20231219180239-dc181d75b848 // indirect
 	golang.org/x/net v0.63.0 // indirect

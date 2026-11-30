@@ -14,7 +14,7 @@ finish() {
     if [ -f /run/kw-lower/timmy-worker ]; then rm -rf /data/timmy/staging; fi
     sync
     if [ "$status" = 0 ]; then exec "$bb" poweroff -f; fi
-    echo "Unkernel guest failed (exit $status)" >&2
+    echo "Roomette guest failed (exit $status)" >&2
     exec "$bb" halt -f
 }
 trap finish EXIT

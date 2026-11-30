@@ -130,7 +130,7 @@ esac
 
 func TestGuestPrivateBase(t *testing.T) {
 	if os.Getenv("TIMMY_TEST_GUEST") != "1" {
-		t.Skip("set TIMMY_TEST_GUEST=1 to boot unkernel")
+		t.Skip("set TIMMY_TEST_GUEST=1 to boot Roomette")
 	}
 	testRegistry(t)
 	if os.Getenv("TIMMY_HOME") == "" {

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Runs inside the unkernel VM. Only /data persists.
+# Runs inside the Roomette VM. Only /data persists.
 set -eu
 umask 022
-mountpoint -q /data || { echo "unkernel data disk is not mounted" >&2; exit 1; }
+mountpoint -q /data || { echo "Roomette data disk is not mounted" >&2; exit 1; }
 base=/data/timmy
 # The disk outlives the tool's earlier name. Keep the cache made under it.
 if [ -d /data/loop-docker ] && [ ! -e "$base" ]; then

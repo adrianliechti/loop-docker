@@ -123,6 +123,12 @@ Named volumes are directories below `volumes` in the storage directory, named af
 
 ## Development
 
+Timmy mounts its own Alpine guest on the kernel embedded by Roomette. Timmy pulls OCI images, BuildKit builds them, and `crun` starts their processes. ARM64 programs use the AArch64 CPU in Roomette. For `linux/amd64` images, the guest registers BuildKit’s `qemu-x86_64` with Linux `binfmt_misc`.
+
+Run `task roomette:local` to build `./timmy` with the Roomette module in your Go workspace. For a new workspace, put the checkout in `../roomette`. The local Go workspace also applies to `go build` and `go test`. Use `task roomette:download` to update and build the published module, or `GOWORK=off` for an individual command.
+
+Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it from a Roomette checkout, or `ROOMETTE_DISTRO` to supply a guest root disk.
+
 To embed the CLI, import `github.com/adrianliechti/timmy/cli` and call `(cli.Command{Name: "mytool container"}).Run(ctx, args)`.
 
 Run `go test ./...` for unit tests, or set `TIMMY_TEST_GUEST=1` to include guest tests. Use `task guest:build` to rebuild the embedded guest.

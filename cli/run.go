@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/docker/cli/pkg/kvfile"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/spf13/pflag"
@@ -38,7 +38,7 @@ type runOptions struct {
 	started  func()          // Called when the container's process exists.
 	// Called with the network of the guest when it has one, so that other
 	// services can reach it, and with nil when it is gone.
-	attached func(*unkernel.Network)
+	attached func(*roomette.Network)
 	// When the context ends, the container gets stopSignal, or the image's
 	// own, and stopGrace to exit. With no grace the guest ends at once.
 	stopSignal string

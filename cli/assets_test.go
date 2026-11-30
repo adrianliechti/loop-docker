@@ -11,9 +11,9 @@ import (
 // The kernel's /init accepts the embedded image as its root: an EROFS volume
 // labelled kwroot, served read-only from the executable.
 func TestEmbeddedGuestImage(t *testing.T) {
-	t.Setenv("UNKERNEL_DIR", "")
-	t.Setenv("UNKERNEL_KERNEL", "")
-	t.Setenv("UNKERNEL_DISTRO", "")
+	t.Setenv("ROOMETTE_DIR", "")
+	t.Setenv("ROOMETTE_KERNEL", "")
+	t.Setenv("ROOMETTE_DISTRO", "")
 	var disks guestDisks
 	defer disks.close()
 	if _, err := disks.boot(); err != nil {
@@ -41,13 +41,13 @@ func TestEmbeddedGuestImage(t *testing.T) {
 
 func TestGuestDiskOverride(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("UNKERNEL_DIR", "")
-	t.Setenv("UNKERNEL_KERNEL", "")
+	t.Setenv("ROOMETTE_DIR", "")
+	t.Setenv("ROOMETTE_KERNEL", "")
 	path := filepath.Join(dir, "guest.erofs")
 	if err := os.WriteFile(path, []byte("custom"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("UNKERNEL_DISTRO", path)
+	t.Setenv("ROOMETTE_DISTRO", path)
 	var disks guestDisks
 	defer disks.close()
 	if _, err := disks.boot(); err != nil {
@@ -55,5 +55,24 @@ func TestGuestDiskOverride(t *testing.T) {
 	}
 	if d := disks[0]; d.File == nil || d.File.Name() != path || !d.ReadOnly || d.Image != nil {
 		t.Fatal("expected a read-only file-backed override")
+	}
+}
+
+func TestRoometteCheckout(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "bundle"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bundle", "roomette.wasm"), []byte("checkout"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ROOMETTE_DIR", dir)
+	t.Setenv("ROOMETTE_KERNEL", "")
+	t.Setenv("ROOMETTE_DISTRO", "")
+	var disks guestDisks
+	defer disks.close()
+	kernel, err := disks.boot()
+	if err != nil || string(kernel) != "checkout" {
+		t.Fatalf("expected kernel from Roomette checkout, got %d bytes and error %v", len(kernel), err)
 	}
 }

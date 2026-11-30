@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -366,8 +366,8 @@ volumes:
 		}
 	}
 	hosts := []string{
-		unkernel.GuestIP + " web front www", "169.254.127.2 cache", "169.254.127.3 db database", "169.254.127.4 replica",
-		unkernel.HostIP + " host.docker.internal", "10.1.2.3 legacy",
+		roomette.GuestIP + " web front www", "169.254.127.2 cache", "169.254.127.3 db database", "169.254.127.4 replica",
+		roomette.HostIP + " host.docker.internal", "10.1.2.3 legacy",
 	}
 	if got := run.services["web"].options.hosts; !slices.Equal(got, hosts) {
 		t.Fatalf("hosts of web: %q", got)

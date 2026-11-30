@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
 )
@@ -37,7 +37,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 	if err != nil {
 		return err
 	}
-	cfg := unkernel.Config{Kernel: kernel, Console: cmd.Stderr}
+	cfg := roomette.Config{Kernel: kernel, Console: cmd.Stderr}
 	if j.Build != nil {
 		if err = prepareCacheDisk(j.Disk, tmp, kernel); err != nil {
 			return err
@@ -89,7 +89,7 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		cfg.InitFiles["timmy-ignore"] = *j.Ignore
 	}
 	cfg.Disks = disks
-	cfg.Network, err = unkernel.NewNetwork(context.WithoutCancel(ctx))
+	cfg.Network, err = roomette.NewNetwork(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}
@@ -101,8 +101,8 @@ func (cmd Command) runGuest(ctx context.Context, j job, stdout io.Writer) error 
 		}
 		defer closeAuth()
 	}
-	fmt.Fprintln(cmd.Stderr, "Starting unkernel builder…")
-	if err = unkernel.Run(ctx, cfg); err != nil {
+	fmt.Fprintln(cmd.Stderr, "Starting Roomette builder…")
+	if err = roomette.Run(ctx, cfg); err != nil {
 		return err
 	}
 	out := disks[3].File
@@ -117,7 +117,7 @@ func prepareCacheDisk(path, tmp string, kernel []byte) error {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		return err
 	}
-	template, err := unkernel.Section(kernel, "unkernel.datadisk")
+	template, err := roomette.DataDiskTemplate(kernel)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func prepareCacheDisk(path, tmp string, kernel []byte) error {
 	}
 	err = sizeSparseDisk(f, 64<<30)
 	if err == nil {
-		err = unkernel.Seed(f, template)
+		err = roomette.Seed(f, template)
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -292,7 +292,7 @@ func extractResult(r io.Reader, dir string) error {
 	}
 }
 
-type guestDisks []unkernel.Disk
+type guestDisks []roomette.Disk
 
 func (disks *guestDisks) close() {
 	for _, d := range *disks {
@@ -321,7 +321,7 @@ func (disks *guestDisks) open(path string, readonly bool, capacity int64) error 
 	// A guest flush does not wait for the drive to empty its cache, which
 	// takes milliseconds on macOS. After a power failure the file systems
 	// are still consistent, but the newest writes may be missing.
-	*disks = append(*disks, unkernel.Disk{File: f, Size: capacity, ReadOnly: readonly, Sync: unkernel.SyncOrdered})
+	*disks = append(*disks, roomette.Disk{File: f, Size: capacity, ReadOnly: readonly, Sync: roomette.SyncOrdered})
 	return nil
 }
 
@@ -332,6 +332,6 @@ func initFiles() map[string][]byte {
 		// An invalid distro normally boots an interactive rescue shell. End a
 		// headless build with a diagnostic instead of waiting for console input.
 		"etc/inittab":  []byte("::sysinit:/bin/sh /timmy-rescue\n"),
-		"timmy-rescue": []byte("echo 'Failed to mount the unkernel guest distro' >&2\n[ ! -f /run/kw-overlay.msg ] || /bin/busybox cat /run/kw-overlay.msg >&2\nexec /bin/busybox halt -f\n"),
+		"timmy-rescue": []byte("echo 'Failed to mount the Roomette guest distro' >&2\n[ ! -f /run/kw-overlay.msg ] || /bin/busybox cat /run/kw-overlay.msg >&2\nexec /bin/busybox halt -f\n"),
 	}
 }

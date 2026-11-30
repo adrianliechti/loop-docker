@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/compose-spec/compose-go/v2/types"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/spf13/pflag"
@@ -416,7 +416,7 @@ type serviceRun struct {
 	start func(context.Context, *service, runOptions) error
 
 	mu       sync.Mutex
-	networks map[string]*unkernel.Network // Of the services whose guest runs now.
+	networks map[string]*roomette.Network // Of the services whose guest runs now.
 }
 
 // serviceAddress is where the other services find the one with this index.
@@ -447,7 +447,7 @@ func (r *serviceRun) connect() (warnings []string) {
 	names := slices.Sorted(maps.Keys(r.services))
 	for _, name := range names {
 		s := r.services[name]
-		s.options.hosts = []string{unkernel.GuestIP + " " + strings.Join(serviceNames(s.config), " ")}
+		s.options.hosts = []string{roomette.GuestIP + " " + strings.Join(serviceNames(s.config), " ")}
 		for index, other := range names {
 			if other == name {
 				continue
@@ -470,7 +470,7 @@ func (r *serviceRun) connect() (warnings []string) {
 			for _, ip := range s.config.ExtraHosts[host] {
 				if ip == "host-gateway" {
 					// As in Docker, the host itself.
-					ip = unkernel.HostIP
+					ip = roomette.HostIP
 				}
 				if net.ParseIP(ip) == nil {
 					warnings = append(warnings, fmt.Sprintf("Service %s: ignoring the extra host %s, %q is not an IP address", name, host, ip))
@@ -607,11 +607,11 @@ func (r *serviceRun) supervise(ctx context.Context, s *service) {
 	for restarts := 0; ; restarts++ {
 		o := s.options
 		// The other services reach this one through its network.
-		o.attached = func(network *unkernel.Network) {
+		o.attached = func(network *roomette.Network) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if r.networks == nil {
-				r.networks = map[string]*unkernel.Network{}
+				r.networks = map[string]*roomette.Network{}
 			}
 			if network == nil {
 				delete(r.networks, name)

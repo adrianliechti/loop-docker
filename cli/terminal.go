@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/containerd/console"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -43,7 +43,7 @@ func (s *guestServices) attachInput(o runOptions, stdin *os.File, tty terminal, 
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(setup, "exec 7<>/dev/tcp/%s/%s\n", unkernel.GatewayIP, port)
+			fmt.Fprintf(setup, "exec 7<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
 		}
 	}
 	if !o.interactive {
@@ -63,7 +63,7 @@ func (s *guestServices) attachInput(o runOptions, stdin *os.File, tty terminal, 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(setup, "exec 6<>/dev/tcp/%s/%s\n", unkernel.GatewayIP, port)
+	fmt.Fprintf(setup, "exec 6<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
 	return nil
 }
 

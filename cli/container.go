@@ -22,7 +22,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/adrianliechti/timmy/internal/share"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/moby/sys/user"
@@ -49,7 +49,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 	}
 	// Keep the Ethernet link draining while the guest streams close on cancellation.
 	// Their final TCP packets still pass through the virtual switch.
-	netw, err := unkernel.NewNetwork(context.WithoutCancel(ctx))
+	netw, err := roomette.NewNetwork(context.WithoutCancel(ctx))
 	if err != nil {
 		return err
 	}
@@ -169,7 +169,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	defer log.Close()
-	err = unkernel.Run(serviceCtx, unkernel.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, InitFiles: files})
+	err = roomette.Run(serviceCtx, roomette.Config{Kernel: kernel, Console: log, Disks: disks, Network: netw, InitFiles: files})
 	if cause := context.Cause(serviceCtx); cause != nil {
 		return cause
 	}
@@ -309,7 +309,7 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 type guestServices struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	network *unkernel.Network
+	network *roomette.Network
 	pending []<-chan error
 	shares  []*share.Share
 	started func() // Called when the guest reports the container's process.
@@ -453,7 +453,7 @@ func (services *guestServices) mountVolumes(state string, volumes []volume, spec
 		if v.readonly {
 			mode = "ro"
 		}
-		fmt.Fprintf(setup, "mkdir -p %s\nmount -t 9p -o %s,%s %s %s\n", dir, opts, mode, unkernel.GatewayIP, dir)
+		fmt.Fprintf(setup, "mkdir -p %s\nmount -t 9p -o %s,%s %s %s\n", dir, opts, mode, roomette.GatewayIP, dir)
 		if s.FileMount() {
 			dir += "/file"
 		}
@@ -492,7 +492,7 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 			return nil, err
 		}
 		outputDone = append(outputDone, done)
-		fmt.Fprintf(setup, "exec %d<>/dev/tcp/%s/%s\n", 3+i, unkernel.GatewayIP, port)
+		fmt.Fprintf(setup, "exec %d<>/dev/tcp/%s/%s\n", 3+i, roomette.GatewayIP, port)
 	}
 
 	port, status, err := s.start(func(c net.Conn) error {
@@ -543,6 +543,6 @@ func (s *guestServices) attachOutput(stdout, stderr io.Writer, setup *strings.Bu
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(setup, "exec 5<>/dev/tcp/%s/%s\n", unkernel.GatewayIP, port)
+	fmt.Fprintf(setup, "exec 5<>/dev/tcp/%s/%s\n", roomette.GatewayIP, port)
 	return status, nil
 }

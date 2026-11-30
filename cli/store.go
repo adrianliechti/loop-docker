@@ -255,7 +255,7 @@ func (cmd Command) buildImage(ctx context.Context, b buildOptions) error {
 	}
 	if b.load {
 		// Docker is an optional import destination. All Dockerfile instructions
-		// have already completed and the unkernel VM has shut down.
+		// have already completed and the Roomette VM has shut down.
 		if err = cmd.loadDocker(ctx, b.Result); err != nil {
 			return err
 		}

@@ -18,14 +18,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 	"github.com/google/go-containerregistry/pkg/authn"
 )
 
 // buildctl runs Docker's credential helper protocol inside the VM. The helper
 // asks the host keychain for one registry at a time. A build has its own TLS
 // certificate and access token because RUN steps share its virtual network.
-func attachBuildAuth(ctx context.Context, network *unkernel.Network, files map[string][]byte) (func(), error) {
+func attachBuildAuth(ctx context.Context, network *roomette.Network, files map[string][]byte) (func(), error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -34,7 +34,7 @@ func attachBuildAuth(ctx context.Context, network *unkernel.Network, files map[s
 		SerialNumber: big.NewInt(1),
 		NotBefore:    time.Unix(0, 0), // The guest clock may lag behind the host.
 		NotAfter:     time.Now().AddDate(1, 0, 0),
-		IPAddresses:  []net.IP{net.ParseIP(unkernel.GatewayIP)},
+		IPAddresses:  []net.IP{net.ParseIP(roomette.GatewayIP)},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
