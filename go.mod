@@ -3,21 +3,21 @@ module github.com/adrianliechti/timmy
 go 1.26.11
 
 require (
-	github.com/adrianliechti/roomette v0.0.0-20261130194151-7ef16fa9b862
+	github.com/adrianliechti/roomette v0.0.0-20261201192346-f3a80e7c7451
 	github.com/compose-spec/compose-go/v2 v2.17.0
 	github.com/containerd/console v1.0.5
 	github.com/distribution/reference v0.6.0
-	github.com/docker/cli v29.7.2+incompatible
+	github.com/docker/cli v29.10.1+incompatible
 	github.com/docker/go-units v0.5.0
-	github.com/gofrs/flock v0.13.1
-	github.com/google/go-containerregistry v0.22.0
+	github.com/gofrs/flock v0.13.2
+	github.com/google/go-containerregistry v0.22.1
 	github.com/hugelgupf/p9 v0.5.1
-	github.com/klauspost/compress v1.19.2
+	github.com/klauspost/compress v1.20.5
 	github.com/moby/patternmatcher v0.6.1
-	github.com/moby/sys/user v0.4.1
+	github.com/moby/sys/user v0.5.1
 	github.com/opencontainers/runtime-spec v1.3.0
 	github.com/sirupsen/logrus v1.10.2
-	github.com/spf13/pflag v1.0.10
+	github.com/spf13/pflag v1.1.0
 	golang.org/x/sys v0.50.0
 )
 

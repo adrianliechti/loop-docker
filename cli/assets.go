@@ -9,8 +9,8 @@ import (
 	"github.com/adrianliechti/roomette"
 )
 
-// The guest's root file system is Alpine with BuildKit, its AMD64 emulator
-// and crun. internal/guest/build.sh builds it.
+// The guest's root file system is Alpine with BuildKit and crun.
+// internal/guest/build.sh builds it.
 //
 //go:embed assets/guest.erofs
 var guestImage string
