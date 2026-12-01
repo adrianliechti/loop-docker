@@ -3,10 +3,6 @@ mkdir -p /data/container/rootfs /run/timmy-runtime
 cd /data/container
 tar --numeric-owner -xf /dev/wdc -C rootfs
 cp /run/kw-lower/timmy-spec config.json
-if [ "$arch" = amd64 ]; then
-    mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-    printf '%s' ':timmy-amd64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\xfe\xff\xff\xff:/usr/local/bin/buildkit-qemu-x86_64:F' >/proc/sys/fs/binfmt_misc/register
-fi
 if [ -e /proc/self/fd/7 ]; then
     # The container has its own devpts mount. Its stdin identifies the slave.
     (
