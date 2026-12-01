@@ -43,9 +43,9 @@ rm "$root/etc/resolv.conf" "$root/dev/null" "$root/var/log/apk.log"
 # The release binaries are static. Symbols and debug information are a third of
 # their size and of no use in the guest.
 bin=$root/usr/local/bin
-tar -xzf "$work/buildkit.tgz" -C "$bin" --strip-components=1 bin/buildkitd bin/buildctl bin/buildkit-qemu-x86_64
+tar -xzf "$work/buildkit.tgz" -C "$bin" --strip-components=1 bin/buildkitd bin/buildctl
 install -m 755 "$work/crun" "$bin/crun"
-strip --strip-all "$bin/buildkitd" "$bin/buildctl" "$bin/buildkit-qemu-x86_64"
+strip --strip-all "$bin/buildkitd" "$bin/buildctl"
 
 # The kernel's /init mounts the disk labelled kwroot. It keeps changes to
 # the root on the data disk under the name in kw-distro, and notes there

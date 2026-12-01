@@ -163,7 +163,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	files["timmy-spec"] = data
-	files["timmy-container"] = []byte("set -eu\narch=" + o.platform.Architecture + "\n" + setup.String() + containerScript)
+	files["timmy-container"] = []byte("set -eu\n" + setup.String() + containerScript)
 	log, err := os.Create(filepath.Join(tmp, "boot.log"))
 	if err != nil {
 		return err
