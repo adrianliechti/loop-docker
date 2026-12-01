@@ -9,8 +9,8 @@ import (
 	"github.com/adrianliechti/roomette"
 )
 
-// The guest's root file system is Alpine with BuildKit and crun.
-// internal/guest/build.sh builds it.
+// The guest's root file system is Alpine with BuildKit, crun and tini.
+// internal/guest/build.sh builds it with Docker from the Dockerfile there.
 //
 //go:embed assets/guest.erofs
 var guestImage string

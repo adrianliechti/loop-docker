@@ -30,10 +30,8 @@ tasks:
       - go build .
 
   guest:build:
-    desc: Rebuild the embedded guest image, by default in a timmy container
-    vars:
-      ENGINE: '{{.ENGINE | default "go run ."}}'
+    desc: Rebuild the embedded guest image with Docker
     cmds:
-      - '{{.ENGINE}} run --rm --platform linux/arm64 -v "{{.TASKFILE_DIR}}/internal/guest:/src:ro" -v "{{.TASKFILE_DIR}}/cli/assets:/out" debian:trixie-slim sh /src/build.sh'
+      - sh "{{.TASKFILE_DIR}}/internal/guest/build.sh" {{.CLI_ARGS}}
       - go test ./cli -run '^TestEmbeddedGuestImage$'
       - go build .

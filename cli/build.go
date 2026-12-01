@@ -59,9 +59,8 @@ func parseBuild(args []string, stdin io.Reader, help io.Writer, name string) (bu
 	noCache := f.Bool("no-cache", false, "Build without cached layers")
 	pull := f.Bool("pull", false, "Resolve base images from the registry")
 	f.BoolVar(&b.push, "push", false, "Push every supplied tag after a successful build")
-	for _, flag := range []string{"builder", "load", "no-cache", "output", "pull", "target"} {
-		_ = f.MarkHidden(flag)
-	}
+	// For scripts written for docker buildx. Its one value is the default.
+	_ = f.MarkHidden("builder")
 	f.Usage = func() { fmt.Fprintf(help, "Usage: %s build [OPTIONS] [CONTEXT]\n", name); f.PrintDefaults() }
 	if err := f.Parse(args); err != nil {
 		return b, err

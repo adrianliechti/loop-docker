@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"cmp"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -9,18 +11,21 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/adrianliechti/roomette"
 	"github.com/docker/cli/pkg/kvfile"
+	"github.com/docker/go-units"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/spf13/pflag"
 )
 
 type runOptions struct {
 	interactive, tty    bool
+	readOnly, init      bool
 	image               string
 	pull, workdir, user string
 	entrypoint          []string // Replaces the image's entrypoint and command unless nil.
@@ -29,10 +34,11 @@ type runOptions struct {
 	env                 []string
 	ports               []publishedPort
 	volumes             []volume
+	tmpfs               []tmpfsMount
+	hostname            string   // The default is "timmy".
+	hosts               []string // Lines for the container's /etc/hosts.
 
 	// The rest is for a service of compose run. It has no flag of run.
-	hostname string          // The default is "timmy".
-	hosts    []string        // Lines for the container's /etc/hosts.
 	files    []containerFile // Its configs and secrets that are not files of the host.
 	forwards []forward       // The other services, as this one reaches them.
 	started  func()          // Called when the container's process exists.
@@ -67,6 +73,14 @@ type containerFile struct {
 type volume struct {
 	source, target  string
 	named, readonly bool
+	nocopy          bool // Leave an empty named volume empty, without the image's files.
+}
+
+// A tmpfsMount is a file system in the guest's memory, which ends with the
+// container.
+type tmpfsMount struct {
+	target  string
+	options []string // Those of mount(8), where exec, suid and dev undo the defaults.
 }
 
 // ExitStatus is the nonzero exit code reported by a container.
@@ -85,19 +99,26 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 	var platform platformFlags
 	platform.add(f, "Platform of the image, default linux/arm64")
 	entrypoint := f.String("entrypoint", "", "Override the image entrypoint")
-	f.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container")
+	f.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container (also --cwd)")
 	f.StringVar(&o.workdir, "cwd", "", "Working directory inside the container")
 	f.StringVarP(&o.user, "user", "u", "", "Container user or UID, optionally followed by :GROUP or :GID")
 	f.StringVar(&o.pull, "pull", "missing", "Pull policy (always, missing or never)")
 	env := f.StringArrayP("env", "e", nil, "Set NAME=VALUE or inherit NAME from the host (repeatable)")
 	envFiles := f.StringArray("env-file", nil, "Read environment variables from a file (repeatable)")
 	ports := f.StringArrayP("publish", "p", nil, "Publish [HOST_IP:]HOST_PORT:CONTAINER_PORT[/tcp|udp] (repeatable)")
-	volumes := f.StringArrayP("volume", "v", nil, "Mount HOST_PATH or VOLUME_NAME at /CONTAINER_PATH[:ro|rw] (repeatable)")
+	volumes := f.StringArrayP("volume", "v", nil, "Mount HOST_PATH or VOLUME_NAME at /CONTAINER_PATH[:OPTIONS], with ro, rw or nocopy (repeatable)")
+	mounts := f.StringArray("mount", nil, "Mount type=bind|volume|tmpfs,source=SOURCE,target=/CONTAINER_PATH[,readonly][,volume-nocopy] (repeatable)")
+	tmpfs := f.StringArray("tmpfs", nil, "Mount a tmpfs at /CONTAINER_PATH[:OPTIONS], noexec unless OPTIONS say exec (repeatable)")
+	f.BoolVar(&o.readOnly, "read-only", false, "Mount the container's root file system read-only")
+	f.StringVar(&o.hostname, "hostname", "", "Host name of the container")
+	hosts := f.StringArray("add-host", nil, "Add HOST:IP to /etc/hosts, with host-gateway for the host itself (repeatable)")
+	f.BoolVar(&o.init, "init", false, "Run an init process that forwards signals and reaps processes")
 	f.BoolVarP(&o.interactive, "interactive", "i", false, "Attach standard input")
 	f.BoolVarP(&o.tty, "tty", "t", false, "Allocate a pseudo-terminal")
-	f.Bool("rm", false, "Remove the container on exit (always applied)")
-	f.Bool("remove", false, "Remove the container on exit (always applied)")
-	for _, flag := range []string{"cwd", "entrypoint", "env-file", "pull", "remove", "user"} {
+	f.Bool("rm", false, "Remove the container on exit, which is always done (also --remove)")
+	f.Bool("remove", false, "Remove the container on exit, which is always done")
+	// Apple's container has these second names. They share a line with the first.
+	for _, flag := range []string{"cwd", "remove"} {
 		_ = f.MarkHidden(flag)
 	}
 	f.Usage = func() {
@@ -146,19 +167,202 @@ func parseRun(args []string, help io.Writer, name string) (runOptions, error) {
 		}
 		o.ports = append(o.ports, p)
 	}
-	targets := map[string]bool{}
-	for _, s := range *volumes {
-		v, err := parseVolume(s)
+	if o.hostname != "" && (len(o.hostname) > 64 || !hostName.MatchString(o.hostname)) {
+		return o, fmt.Errorf("invalid --hostname %q", o.hostname)
+	}
+	// As in Docker, the container finds its own name.
+	o.hosts = []string{roomette.GuestIP + " " + cmp.Or(o.hostname, "timmy")}
+	for _, s := range *hosts {
+		line, err := parseAddHost(s)
 		if err != nil {
 			return o, err
 		}
-		if targets[v.target] {
-			return o, fmt.Errorf("duplicate mount target %s", v.target)
+		o.hosts = append(o.hosts, line)
+	}
+	targets := map[string]bool{}
+	target := func(t string) error {
+		if targets[t] {
+			return fmt.Errorf("duplicate mount target %s", t)
 		}
-		targets[v.target] = true
+		targets[t] = true
+		return nil
+	}
+	for _, s := range *volumes {
+		v, err := parseVolume(s)
+		if err == nil {
+			err = target(v.target)
+		}
+		if err != nil {
+			return o, err
+		}
 		o.volumes = append(o.volumes, v)
 	}
+	for _, s := range *mounts {
+		v, t, err := parseMount(s)
+		if err != nil {
+			return o, err
+		}
+		if t != nil {
+			err = target(t.target)
+			o.tmpfs = append(o.tmpfs, *t)
+		} else {
+			err = target(v.target)
+			o.volumes = append(o.volumes, v)
+		}
+		if err != nil {
+			return o, err
+		}
+	}
+	for _, s := range *tmpfs {
+		t, err := parseTmpfs("--tmpfs", s)
+		if err == nil {
+			err = target(t.target)
+		}
+		if err != nil {
+			return o, err
+		}
+		o.tmpfs = append(o.tmpfs, t)
+	}
 	return o, nil
+}
+
+// hostName matches the names of --hostname and --add-host.
+var hostName = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
+
+// parseAddHost returns the line of /etc/hosts for HOST:IP or HOST=IP, where
+// an IPv6 address may be in brackets. As in Docker and Compose, host-gateway
+// is the host itself, which is also host.containers.internal.
+func parseAddHost(s string) (string, error) {
+	host, ip, ok := strings.Cut(s, "=")
+	if !ok {
+		host, ip, ok = strings.Cut(s, ":")
+	}
+	if ip == "host-gateway" {
+		ip = roomette.HostIP
+	}
+	ip = strings.TrimSuffix(strings.TrimPrefix(ip, "["), "]")
+	if !ok || !hostName.MatchString(host) || net.ParseIP(ip) == nil {
+		return "", fmt.Errorf("invalid --add-host %q, expected HOST:IP", s)
+	}
+	return ip + " " + host, nil
+}
+
+// mountTarget is the clean form of an absolute path in the container other
+// than its root.
+func mountTarget(flag, target string) (string, error) {
+	clean := path.Clean(target)
+	if !path.IsAbs(target) || clean == "/" {
+		return "", fmt.Errorf("invalid %s target %q, expected an absolute path other than /", flag, target)
+	}
+	return clean, nil
+}
+
+// parseTmpfs reads /CONTAINER_PATH[:OPTIONS] of --tmpfs or of the tmpfs of a
+// service, where the options are those of mount(8) for tmpfs, such as
+// size=64m or mode=1777.
+func parseTmpfs(what, s string) (tmpfsMount, error) {
+	target, options, _ := strings.Cut(s, ":")
+	var t tmpfsMount
+	var err error
+	if t.target, err = mountTarget(what, target); err != nil {
+		return t, err
+	}
+	if options != "" {
+		t.options = strings.Split(options, ",")
+	}
+	if slices.Contains(t.options, "") {
+		return t, fmt.Errorf("invalid %s %q, expected /CONTAINER_PATH[:OPTION,...]", what, s)
+	}
+	return t, nil
+}
+
+// parseMount reads a --mount: a host path as type=bind, a named volume as
+// type=volume and a tmpfs as type=tmpfs, with the keys that Docker and
+// Apple's container give them.
+func parseMount(s string) (volume, *tmpfsMount, error) {
+	var v volume
+	var t tmpfsMount
+	fields, err := csv.NewReader(strings.NewReader(s)).Read()
+	if err != nil {
+		return v, nil, fmt.Errorf("invalid --mount %q: %w", s, err)
+	}
+	kind, target := "volume", ""
+	for _, field := range fields {
+		key, value, hasValue := strings.Cut(field, "=")
+		switch key {
+		case "type":
+			kind = value
+		case "source", "src":
+			v.source = value
+		case "target", "destination", "dst":
+			target = value
+		case "readonly", "ro", "volume-nocopy":
+			set := true
+			if hasValue {
+				if set, err = strconv.ParseBool(value); err != nil {
+					return v, nil, fmt.Errorf("invalid --mount %q: %s is not true or false", s, key)
+				}
+			}
+			if key == "volume-nocopy" {
+				v.nocopy = set
+			} else {
+				v.readonly = set
+			}
+		case "tmpfs-size":
+			size, err := units.RAMInBytes(value)
+			if err != nil || size <= 0 {
+				return v, nil, fmt.Errorf("invalid --mount %q: tmpfs-size %q", s, value)
+			}
+			t.options = append(t.options, "size="+strconv.FormatInt(size, 10))
+		case "tmpfs-mode":
+			mode, err := strconv.ParseUint(value, 8, 32)
+			if err != nil || mode > 07777 {
+				return v, nil, fmt.Errorf("invalid --mount %q: tmpfs-mode %q is not an octal mode", s, value)
+			}
+			t.options = append(t.options, fmt.Sprintf("mode=%o", mode))
+		default:
+			return v, nil, fmt.Errorf("unsupported --mount option %q", key)
+		}
+	}
+	if target == "" {
+		return v, nil, fmt.Errorf("invalid --mount %q: it needs a target", s)
+	}
+	if kind != "tmpfs" && len(t.options) > 0 {
+		return v, nil, fmt.Errorf("invalid --mount %q: tmpfs options for a %s mount", s, kind)
+	}
+	if kind != "volume" && v.nocopy {
+		return v, nil, fmt.Errorf("invalid --mount %q: volume-nocopy for a %s mount", s, kind)
+	}
+	switch kind {
+	case "tmpfs":
+		if v.source != "" {
+			return v, nil, fmt.Errorf("invalid --mount %q: a tmpfs has no source", s)
+		}
+		if t.target, err = mountTarget("--mount", target); err != nil {
+			return v, nil, err
+		}
+		if v.readonly {
+			t.options = append(t.options, "ro")
+		}
+		return v, &t, nil
+	case "bind":
+		if v.source == "" {
+			return v, nil, fmt.Errorf("invalid --mount %q: a bind mount needs a source", s)
+		}
+		// Unlike --volume, which creates it, as Docker does.
+		if _, err := os.Stat(v.source); err != nil {
+			return v, nil, fmt.Errorf("bind source: %w", err)
+		}
+	case "volume":
+		if !volumeName.MatchString(v.source) || !filepath.IsLocal(v.source) {
+			return v, nil, fmt.Errorf("invalid --mount %q: a volume needs a name as its source", s)
+		}
+		v.named = true
+	default:
+		return v, nil, fmt.Errorf("invalid --mount %q: type is bind, volume or tmpfs", s)
+	}
+	v.target, err = mountTarget("--mount", target)
+	return v, nil, err
 }
 
 func parseRunEnv(files, flags []string) ([]string, error) {
@@ -219,13 +423,23 @@ var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 func parseVolume(s string) (volume, error) {
 	var v volume
 	spec := s
-	if strings.HasSuffix(spec, ":ro") || strings.HasSuffix(spec, ":rw") {
-		v.readonly = strings.HasSuffix(spec, ":ro")
-		spec = spec[:len(spec)-3]
+	// The options follow the last colon. A target has a slash.
+	if i := strings.LastIndexByte(spec, ':'); i > 0 && !strings.Contains(spec[i+1:], "/") {
+		for _, option := range strings.Split(spec[i+1:], ",") {
+			switch option {
+			case "ro", "rw":
+				v.readonly = option == "ro"
+			case "nocopy":
+				v.nocopy = true
+			default:
+				return v, fmt.Errorf("invalid --volume %q, unknown option %q", s, option)
+			}
+		}
+		spec = spec[:i]
 	}
 	i := strings.LastIndexByte(spec, ':')
 	if i <= 0 || !path.IsAbs(spec[i+1:]) {
-		return v, fmt.Errorf("invalid --volume %q, expected SOURCE:/DEST[:ro|rw]", s)
+		return v, fmt.Errorf("invalid --volume %q, expected SOURCE:/DEST[:ro|rw|nocopy]", s)
 	}
 	v.source, v.target = spec[:i], path.Clean(spec[i+1:])
 	if v.target == "/" {

@@ -213,6 +213,7 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 		image: image, pull: "never", platform: platform, tty: s.Tty,
 		workdir: s.WorkingDir, user: s.User, command: s.Command,
 		hostname: cmp.Or(s.Hostname, s.Name), stopSignal: s.StopSignal,
+		init: s.Init != nil && *s.Init, readOnly: s.ReadOnly,
 	}
 	if s.Entrypoint != nil {
 		o.entrypoint = s.Entrypoint
@@ -238,12 +239,30 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 	targets := map[string]bool{}
 	for _, mount := range s.Volumes {
 		v := volume{source: mount.Source, target: path.Clean(mount.Target), readonly: mount.ReadOnly}
+		var t *tmpfsMount
 		switch {
-		case mount.Type == types.VolumeTypeTmpfs, mount.Type == types.VolumeTypeVolume && mount.Source == "":
-			// The file system of a container does not outlive it either.
-			continue
+		case mount.Type == types.VolumeTypeTmpfs:
+			t = &tmpfsMount{target: v.target}
+			if mount.Tmpfs != nil && mount.Tmpfs.Size > 0 {
+				t.options = append(t.options, fmt.Sprintf("size=%d", mount.Tmpfs.Size))
+			}
+			if mount.Tmpfs != nil && mount.Tmpfs.Mode != 0 {
+				t.options = append(t.options, fmt.Sprintf("mode=%o", mount.Tmpfs.Mode))
+			}
+			if mount.ReadOnly {
+				t.options = append(t.options, "ro")
+			}
+		case mount.Type == types.VolumeTypeVolume && mount.Source == "":
+			// The file system of a container does not outlive it either, but
+			// a read-only one needs the volume to write to.
+			if !s.ReadOnly {
+				continue
+			}
+			copied := writableCopy(v.target)
+			t = &copied
 		case mount.Type == types.VolumeTypeVolume:
 			v.named, v.source = true, cmp.Or(project.Volumes[mount.Source].Name, mount.Source)
+			v.nocopy = mount.Volume != nil && mount.Volume.NoCopy
 			if !volumeName.MatchString(v.source) || !filepath.IsLocal(v.source) {
 				return o, nil, fmt.Errorf("unsupported volume name %q", v.source)
 			}
@@ -254,7 +273,22 @@ func serviceOptions(project *types.Project, s types.ServiceConfig, image string,
 			return o, nil, fmt.Errorf("invalid or repeated mount target %q", mount.Target)
 		}
 		targets[v.target] = true
-		o.volumes = append(o.volumes, v)
+		if t != nil {
+			o.tmpfs = append(o.tmpfs, *t)
+		} else {
+			o.volumes = append(o.volumes, v)
+		}
+	}
+	for _, spec := range s.Tmpfs {
+		t, err := parseTmpfs("tmpfs", spec)
+		if err != nil {
+			return o, nil, err
+		}
+		if targets[t.target] {
+			return o, nil, fmt.Errorf("invalid or repeated mount target %q", t.target)
+		}
+		targets[t.target] = true
+		o.tmpfs = append(o.tmpfs, t)
 	}
 	warnings, err := serviceFiles(project, s, &o, targets)
 	return o, warnings, err

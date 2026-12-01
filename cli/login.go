@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,9 +38,8 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 	f := pflag.NewFlagSet("login", pflag.ContinueOnError)
 	f.SetOutput(cmd.Stdout)
 	username := f.StringP("username", "u", "", "Registry username")
-	password := f.StringP("password", "p", "", "Password or access token (use - to read from stdin)")
+	password := f.StringP("password", "p", "", "Password or access token, or - to read it from stdin")
 	passwordStdin := f.Bool("password-stdin", false, "Read the password or access token from stdin")
-	_ = f.MarkHidden("password")
 	f.Usage = func() {
 		fmt.Fprintf(cmd.Stdout, "Usage: %s login [OPTIONS] [REGISTRY]\n", cmd.Name)
 		f.PrintDefaults()
@@ -66,14 +66,8 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 		return errors.New("a password requires --username")
 	}
 
-	key := reg.RegistryStr()
-	if key == name.DefaultRegistry {
-		key = authn.DefaultAuthKey
-	}
-	dir := os.Getenv("DOCKER_CONFIG")
-	if dir == "" {
-		dir = config.Dir()
-	}
+	key := loginKey(reg)
+	dir := loginDir()
 	tty := hostTerminal(cmd.Stdin, cmd.Stderr, true)
 	if *username == "" {
 		if f.Changed("username") {
@@ -146,6 +140,93 @@ func (cmd Command) login(ctx context.Context, args []string) error {
 	return nil
 }
 
+// loginKey is the name under which Docker saves the credentials of reg.
+func loginKey(reg name.Registry) string {
+	if reg.RegistryStr() == name.DefaultRegistry {
+		return authn.DefaultAuthKey
+	}
+	return reg.RegistryStr()
+}
+
+func loginDir() string {
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		return dir
+	}
+	return config.Dir()
+}
+
+// logout removes the saved credentials of a registry, also those that an
+// older Docker saved under a URL of it.
+func (cmd Command) logout(ctx context.Context, args []string) error {
+	f := pflag.NewFlagSet("logout", pflag.ContinueOnError)
+	f.SetOutput(cmd.Stdout)
+	f.Usage = func() {
+		fmt.Fprintf(cmd.Stdout, "Usage: %s logout [REGISTRY]\n", cmd.Name)
+		f.PrintDefaults()
+	}
+	if err := f.Parse(args); errors.Is(err, pflag.ErrHelp) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if f.NArg() > 1 {
+		return errors.New("logout accepts one registry hostname, optionally with a port")
+	}
+	reg, err := loginRegistry(f.Arg(0))
+	if err != nil {
+		return err
+	}
+	key := loginKey(reg)
+	keys := []string{key}
+	if key != authn.DefaultAuthKey {
+		keys = append(keys, "https://"+key, "http://"+key)
+	}
+	dir := loginDir()
+	lock, err := lockLogins(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	cf, err := loginConfig(dir)
+	if err != nil {
+		return err
+	}
+	found := false
+	var unreadable error
+	for _, k := range keys {
+		store := cf.GetCredentialsStore(k)
+		saved, err := store.Get(k)
+		// What a helper holds has an entry in config.json as well.
+		if _, inFile := cf.AuthConfigs[k]; !inFile {
+			if err != nil {
+				unreadable = cmp.Or(unreadable, err)
+				continue
+			}
+			if saved.Username == "" && saved.Password == "" && saved.IdentityToken == "" && saved.RegistryToken == "" {
+				continue
+			}
+		}
+		// A credential helper that is broken or gone cannot be asked, but
+		// the entry in config.json can still go, as in Docker.
+		if err := store.Erase(k); err != nil {
+			fmt.Fprintf(cmd.Stderr, "Warning: remove credentials for %s: %v\n", reg, err)
+			if err := credentials.NewFileStore(cf).Erase(k); err != nil {
+				return fmt.Errorf("remove credentials for %s: %w", reg, err)
+			}
+		}
+		found = true
+	}
+	if !found && unreadable != nil {
+		return fmt.Errorf("read credentials for %s: %w", reg, unreadable)
+	}
+	if !found {
+		fmt.Fprintln(cmd.Stdout, "Not logged in to", reg)
+		return nil
+	}
+	fmt.Fprintln(cmd.Stdout, "Removed login credentials for", reg)
+	return nil
+}
+
 // A terminal in line mode supplies one line per read. End the cancellable
 // input pump on newline so an interactive prompt doesn't wait for EOF.
 type loginLine struct{ bytes.Buffer }
@@ -178,14 +259,23 @@ func loginConfig(dir string) (*configfile.ConfigFile, error) {
 	return cf, nil
 }
 
-func storeLogin(ctx context.Context, dir string, entry types.AuthConfig) error {
+// lockLogins serializes the changes to config.json, which each save rewrites.
+// Read it under the lock so that concurrent logins and logouts for different
+// registries preserve each other's entries.
+func lockLogins(ctx context.Context, dir string) (*flock.Flock, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return nil, err
 	}
-	// Each save rewrites config.json. Reload it under the lock so concurrent
-	// logins for different registries preserve each other's entries.
 	lock := flock.New(filepath.Join(dir, ".timmy-login.lock"))
 	if _, err := lock.TryLockContext(ctx, 50*time.Millisecond); err != nil {
+		return nil, err
+	}
+	return lock, nil
+}
+
+func storeLogin(ctx context.Context, dir string, entry types.AuthConfig) error {
+	lock, err := lockLogins(ctx, dir)
+	if err != nil {
 		return err
 	}
 	defer lock.Close()

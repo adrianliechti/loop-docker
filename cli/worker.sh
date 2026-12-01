@@ -29,7 +29,28 @@ export BUILDKIT_HOST=unix:///run/timmy-buildkit.sock
 
 # The guest kernel has no device-cgroup BPF. crun can execute a build
 # container with its mount/PID namespaces while leaving cgroups to the VM.
-printf '%s\n' '#!/bin/sh' 'exec crun --cgroup-manager=disabled "$@"' >/run/timmy-crun
+#
+# BuildKit's seccomp profile names the architectures of the machine that it
+# was built for, arm64's, and the kernel kills a process whose system calls
+# come from another. Roomette runs amd64 programs as x86-64 tasks. Allow them
+# the same calls by name, and the two that only x86-64 has, as BuildKit's
+# profile does on an amd64 machine.
+cat >/run/timmy-crun <<'CRUN'
+#!/bin/sh
+bundle=
+for arg; do
+    case $bundle in
+    next) bundle=$arg ;;
+    '') case $arg in --bundle | -b) bundle=next ;; --bundle=*) bundle=${arg#--bundle=} ;; esac ;;
+    esac
+done
+config=$bundle/config.json
+if [ -f "$config" ] && grep -q '"SCMP_ARCH_AARCH64"' "$config" && ! grep -q '"SCMP_ARCH_X86_64"' "$config"; then
+    sed -i -e 's/"SCMP_ARCH_AARCH64"/"SCMP_ARCH_AARCH64","SCMP_ARCH_X86_64"/' \
+        -e 's/"syscalls":\[/"syscalls":[{"names":["arch_prctl","modify_ldt"],"action":"SCMP_ACT_ALLOW"},/' "$config"
+fi
+exec crun --cgroup-manager=disabled "$@"
+CRUN
 chmod 755 /run/timmy-crun
 cat >/run/timmy-buildkit.toml <<'TOML'
 [worker.oci]

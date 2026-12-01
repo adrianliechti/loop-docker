@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -110,6 +111,12 @@ func Open(source string, readonly bool) (*Share, error) {
 	return s, nil
 }
 func (s *Share) FileMount() bool { return s.single != nil }
+
+// Own records the owner of a file of a directory share, as the guest's chown
+// does. name is relative to the directory, with slashes.
+func (s *Share) Own(name string, uid, gid int) {
+	s.owners.set(filepath.FromSlash(path.Clean(name)), owner{uint32(uid), uint32(gid)})
+}
 func (s *Share) Close() error {
 	if s.single != nil {
 		return s.single.Close()

@@ -15,6 +15,7 @@ const imageUsage = `Usage: %[1]s COMMAND
 
 Commands:
   list, ls     List local images
+  inspect      Show images in JSON
   pull         Pull an image from a registry
   push         Push an image to a registry
   tag          Give an image another name
@@ -49,6 +50,8 @@ func (cmd Command) imageCommand(ctx context.Context, args []string) error {
 		f.BoolVarP(&quiet, "quiet", "q", false, "Only print the image names")
 		f.BoolVarP(&verbose, "verbose", "v", false, "Also print platforms, age and size")
 		f.StringVar(&format, "format", "table", "Output format (table or json)")
+	case "inspect":
+		usage = "IMAGE [IMAGE...]"
 	case "pull":
 		usage = "[OPTIONS] REFERENCE"
 		platform.add(f, "Platform to pull, default linux/arm64")
@@ -92,6 +95,10 @@ func (cmd Command) imageCommand(ctx context.Context, args []string) error {
 				return err
 			}
 			return writeImages(cmd.Stdout, images, format, quiet, verbose)
+		}
+	case "inspect":
+		if f.NArg() > 0 {
+			return cmd.inspectImages(dir, f.Args())
 		}
 	case "pull":
 		if f.NArg() == 1 {

@@ -2,8 +2,8 @@ github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAw
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
-github.com/adrianliechti/roomette v0.0.0-20261201192346-f3a80e7c7451 h1:ksK1KYn0OhcRMXUigq4vAeNORqjF++yDEz4c+lD1Baw=
-github.com/adrianliechti/roomette v0.0.0-20261201192346-f3a80e7c7451/go.mod h1:VtP8V4gB7BqlzjijAUHtTSbQG4wqpZlU8CHq45h90qI=
+github.com/adrianliechti/roomette v0.0.0-20261201205200-939346840a80 h1:g9Fb1beljAV1lkIHrziD+CajSfDXxx/lV5iBVajbIyc=
+github.com/adrianliechti/roomette v0.0.0-20261201205200-939346840a80/go.mod h1:VtP8V4gB7BqlzjijAUHtTSbQG4wqpZlU8CHq45h90qI=
 github.com/armon/go-proxyproto v0.0.0-20210323213023-7e956b284f0a/go.mod h1:QmP9hvJ91BbJmGVGSbutW19IC0Q9phDCLGaomwTJbgU=
 github.com/compose-spec/compose-go/v2 v2.17.0 h1:o4jRHLu3XFLATGiFP7nLb2WPRmVV5Xa3gUrzCTw5ko0=
 github.com/compose-spec/compose-go/v2 v2.17.0/go.mod h1:JLI2dZq3P3BP3ywEEZwXMqL5/A646+bE8C49yOWu9L0=

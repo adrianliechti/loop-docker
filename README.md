@@ -22,6 +22,13 @@ Builds, runs, and pulls default to `linux/arm64`. Use `--arch amd64` or `--platf
 
 A container reaches what listens on the host's own loopback as `host.containers.internal`, for example a server on port 4242 at `http://host.containers.internal:4242`. `host.docker.internal` is another name for it.
 
+`--volume` and `--mount` mount a host directory or a named volume into the container, and `--tmpfs` a file system in memory. `--read-only` keeps the container from changing the files of its image, except below the volumes that the image declares. Each of those starts as a copy in memory of the image's files there. `--init` starts the command under tini, which passes signals on to it and reaps the processes that end. `--hostname` names the container, and `--add-host` adds a name to its `/etc/hosts`, where `host-gateway` is the host.
+
+```sh
+timmy run --rm --read-only --tmpfs /tmp --mount type=bind,source=.,target=/src,readonly alpine ls /src
+timmy run --rm --init --add-host api:host-gateway myapp:dev
+```
+
 ## Images
 
 `timmy image` manages the local images. `timmy i` is short for it.
@@ -29,11 +36,12 @@ A container reaches what listens on the host's own loopback as `host.containers.
 ```sh
 timmy image pull alpine
 timmy image list
+timmy image inspect alpine
 timmy image tag alpine registry.example.com/team/base:v1
 timmy image delete alpine
 ```
 
-`image list --verbose` adds the platforms, age and size of each image, and `--format json` prints everything. `image delete` takes names, digests and IDs, or `--all`. It frees what no other image uses.
+`image list --verbose` adds the platforms, age and size of each image, and `--format json` prints everything. `image inspect` prints that and the configuration of each platform that is here as JSON. `image delete` takes names, digests and IDs, or `--all`. It frees what no other image uses.
 
 To publish a multi-platform image, use a registry and repository you can write to.
 
@@ -43,7 +51,7 @@ timmy build --platform linux/arm64,linux/amd64 --tag registry.example.com/team/m
 timmy image push registry.example.com/team/base:v1
 ```
 
-The registry credentials are the ones of Docker, in `~/.docker` or `DOCKER_CONFIG`. For offline transfer, save and load a local image.
+The registry credentials are the ones of Docker, in `~/.docker` or `DOCKER_CONFIG`. `timmy registry logout registry.example.com` removes them. For offline transfer, save and load a local image.
 
 ```sh
 timmy image save --output myapp.tar myapp:dev
@@ -51,6 +59,22 @@ timmy image load --input myapp.tar
 ```
 
 Use `timmy COMMAND --help` for the options. Set `TIMMY_HOME` to change the local storage directory from `~/.timmy`.
+
+## Volumes
+
+A named volume keeps data from one container to the next. It is a directory below `volumes` in the storage directory, made by `volume create` or by the first container that mounts it, and it stays until it is deleted. `timmy v` is short for `timmy volume`.
+
+```sh
+timmy volume create data
+timmy run --rm -v data:/var/lib/data alpine touch /var/lib/data/file
+timmy volume list
+timmy volume inspect data
+timmy volume delete data
+```
+
+As in Docker, a container that mounts an empty volume first fills it with what the image has at that path. Those files keep their owners for as long as `timmy` runs, as the files that a container gives an owner do. `-v data:/path:nocopy`, `--mount type=volume,…,volume-nocopy` and `nocopy` in a Compose file leave the volume empty.
+
+`volume delete` takes names or `--all`, and `volume prune` deletes every volume that no running container uses. Neither deletes a volume while a container uses it.
 
 ## Compose
 
@@ -119,7 +143,9 @@ What differs from Docker Compose:
 - Each service runs once: `scale` and `deploy` are ignored, as are `network_mode`, `privileged`, `cap_add` and `devices`.
 - A config or secret that is `external` or has a driver is an error, and the `secrets` of a build are ignored.
 
-Named volumes are directories below `volumes` in the storage directory, named after the project and the volume. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
+`init`, `read_only` and `tmpfs` work as `--init`, `--read-only` and `--tmpfs` of `run` do, and so does a volume of type `tmpfs`. A volume without a source is part of the container's own file system. When the service is `read_only`, it is a copy in memory of the image's files there, which the service can change.
+
+Named volumes are [volumes](#volumes) named after the project and the volume, such as `myapp_data`. On the host their files belong to you. The owner that a container gives a file holds for as long as `timmy` runs: an image that takes ownership of its data directory when it starts, as `postgres` does, keeps its data in a volume, and takes ownership again the next time.
 
 ## Development
 
@@ -131,4 +157,4 @@ Set `ROOMETTE_KERNEL` to load a specific kernel file, `ROOMETTE_DIR` to load it 
 
 To embed the CLI, import `github.com/adrianliechti/timmy/cli` and call `(cli.Command{Name: "mytool container"}).Run(ctx, args)`.
 
-Run `go test ./...` for unit tests, or set `TIMMY_TEST_GUEST=1` to include guest tests. Use `task guest:build` to rebuild the embedded guest.
+Run `go test ./...` for unit tests, or set `TIMMY_TEST_GUEST=1` to include guest tests. `task guest:build` rebuilds the embedded guest with Docker from `internal/guest/Dockerfile` and records its checksum, which `go test` checks. The Alpine image, its packages, the Debian tools and the releases of BuildKit and crun are pinned, so a rebuild makes the same image. Alpine keeps only the latest version of a package, so once one is updated the build fails until the Dockerfile names the new versions.

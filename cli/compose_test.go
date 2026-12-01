@@ -67,12 +67,20 @@ services:
     depends_on:
       db:
         condition: service_started
+    init: true
+    read_only: true
+    tmpfs:
+      - /run
+      - /var/cache:size=8m,exec
     volumes:
       - ./site:/srv/site:ro
       - data:/var/lib/data
       - /cache
       - type: tmpfs
         target: /tmp
+        tmpfs:
+          size: 1m
+          mode: 0o1770
     extra_hosts:
       - "legacy=10.1.2.3"
       - "host.docker.internal=host-gateway"
@@ -174,7 +182,7 @@ func TestComposeProject(t *testing.T) {
 	}
 	want := runOptions{
 		image: "registry.example.test/web:v2", pull: "never", platform: v1.Platform{OS: "linux", Architecture: "arm64"},
-		workdir: "/srv", user: "1000:1000", hostname: "front", stopSignal: "SIGQUIT",
+		workdir: "/srv", user: "1000:1000", hostname: "front", stopSignal: "SIGQUIT", init: true, readOnly: true,
 		entrypoint: []string{"/bin/server", "--verbose"}, command: []string{"serve", "--port", "80"},
 		env: []string{"FROM_FILE=file", "FROM_HOST=host", "MODE=production"},
 		ports: []publishedPort{
@@ -183,6 +191,12 @@ func TestComposeProject(t *testing.T) {
 		volumes: []volume{
 			{source: site, target: "/srv/site", readonly: true},
 			{source: "demo_data", target: "/var/lib/data", named: true},
+		},
+		tmpfs: []tmpfsMount{
+			{target: "/cache", options: []string{"exec", "tmpcopyup"}},
+			{target: "/tmp", options: []string{"size=1048576", "mode=1770"}},
+			{target: "/run"},
+			{target: "/var/cache", options: []string{"size=8m", "exec"}},
 		},
 	}
 	if fmt.Sprintf("%+v", o) != fmt.Sprintf("%+v", want) {
@@ -195,7 +209,7 @@ func TestComposeProject(t *testing.T) {
 	if _, platform, err := serviceImage(project, project.Services["db"]); err != nil || platform.Architecture != "amd64" {
 		t.Fatalf("platform of a service: %v, %v", platform, err)
 	}
-	for _, bad := range []string{"working_dir: relative", `ports: ["8000-8010:80"]`, "volumes: [\"./a:/\"]"} {
+	for _, bad := range []string{"working_dir: relative", `ports: ["8000-8010:80"]`, "volumes: [\"./a:/\"]", "tmpfs: [relative]"} {
 		composeProject(t, map[string]string{"compose.yaml": "services:\n  bad:\n    image: alpine\n    " + bad + "\n"})
 		project, err := composeSource{}.load(t.Context(), nil, true)
 		if err != nil {

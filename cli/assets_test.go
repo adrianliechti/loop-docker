@@ -2,15 +2,30 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	_ "embed"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
+//go:embed assets/guest.erofs.sha256
+var guestImageSum string
+
 // The kernel's /init accepts the embedded image as its root: an EROFS volume
-// labelled kwroot, served read-only from the executable.
+// labelled kwroot, served read-only from the executable. It is the image
+// whose checksum the build recorded.
 func TestEmbeddedGuestImage(t *testing.T) {
+	pin := strings.Fields(guestImageSum)
+	if len(pin) != 2 || pin[1] != "guest.erofs" {
+		t.Fatalf("assets/guest.erofs.sha256 is %q, want the SHA-256 of guest.erofs", guestImageSum)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(guestImage))); got != pin[0] {
+		t.Fatalf("assets/guest.erofs SHA-256 is %s, want %s: run internal/guest/build.sh", got, pin[0])
+	}
 	t.Setenv("ROOMETTE_DIR", "")
 	t.Setenv("ROOMETTE_KERNEL", "")
 	t.Setenv("ROOMETTE_DISTRO", "")

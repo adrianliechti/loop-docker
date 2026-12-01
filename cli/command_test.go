@@ -23,8 +23,12 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 		{[]string{"image", "pull", "--help"}, "mytool container image pull [OPTIONS] REFERENCE"},
 		{[]string{"image", "ls", "--help"}, "mytool container image list [OPTIONS]"},
 		{[]string{"image", "rm", "--help"}, "mytool container image delete [OPTIONS] [IMAGE...]"},
-		{[]string{"registry", "--help"}, "mytool container registry login"},
+		{[]string{"registry", "--help"}, "mytool container registry COMMAND"},
 		{[]string{"r", "login", "--help"}, "mytool container registry login [OPTIONS]"},
+		{[]string{"registry", "logout", "--help"}, "mytool container registry logout [REGISTRY]"},
+		{[]string{"image", "inspect", "--help"}, "mytool container image inspect IMAGE"},
+		{[]string{"volume"}, "Usage: mytool container volume COMMAND"},
+		{[]string{"v", "rm", "--help"}, "mytool container volume delete [OPTIONS] [NAME...]"},
 		{[]string{"compose", "--help"}, "Usage: mytool container compose [OPTIONS] COMMAND"},
 		{[]string{"compose", "run", "--help"}, "mytool container compose run [OPTIONS] [SERVICE...]"},
 		{[]string{"compose", "-f", "missing.yaml", "images", "--help"}, "mytool container compose images"},
@@ -41,7 +45,8 @@ func TestEmbeddedCommandHelp(t *testing.T) {
 	// Commands that have moved say where to.
 	for args, want := range map[string]string{
 		"unknown": "mytool container COMMAND", "pull alpine": "mytool container image pull", "rmi alpine": "mytool container image delete",
-		"login": "mytool container registry login", "image prune": "mytool container image COMMAND", "registry logout": "mytool container registry login",
+		"login": "mytool container registry login", "image prune": "mytool container image COMMAND", "registry list": "mytool container registry COMMAND",
+		"logout": "mytool container registry logout", "volume unknown": "mytool container volume COMMAND",
 		"compose up": "mytool container compose run", "compose down": "run, build, pull, images or config",
 	} {
 		if err := cmd.Run(t.Context(), strings.Fields(args)); err == nil || !strings.Contains(err.Error(), want) {

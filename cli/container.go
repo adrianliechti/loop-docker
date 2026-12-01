@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/adrianliechti/roomette"
 	"github.com/adrianliechti/timmy/internal/share"
+	"github.com/gofrs/flock"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/moby/sys/user"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -152,7 +155,7 @@ func (cmd Command) runContainer(ctx context.Context, o runOptions) error {
 		return err
 	}
 	mountFiles(o.files, files, spec, &setup)
-	if err = services.mountVolumes(state, o.volumes, spec, &setup); err != nil {
+	if err = services.mountVolumes(state, archive, o.volumes, spec, &setup); err != nil {
 		return err
 	}
 	if err = services.attachInput(o, cmd.Stdin, tty, spec, &setup); err != nil {
@@ -227,6 +230,14 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 	if len(args) == 0 {
 		return nil, errors.New("image has no default command, supply a command after the image name")
 	}
+	if o.init {
+		args = append([]string{initPath, "--"}, args...)
+		for _, target := range mountTargets(o) {
+			if target == initPath || strings.HasPrefix(initPath, target+"/") {
+				return nil, fmt.Errorf("init needs %s, which the mount at %s covers", initPath, target)
+			}
+		}
+	}
 	working := c.WorkingDir
 	if o.workdir != "" {
 		working = path.Clean(o.workdir)
@@ -280,9 +291,9 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 		capabilities.Effective = caps
 		capabilities.Permitted = caps
 	}
-	return &specs.Spec{
+	spec := &specs.Spec{
 		Version:  specs.Version,
-		Root:     &specs.Root{Path: "rootfs"},
+		Root:     &specs.Root{Path: "rootfs", Readonly: o.readOnly},
 		Hostname: cmp.Or(o.hostname, "timmy"),
 		Process: &specs.Process{
 			Args: args, Env: containerEnv(c.Env, o.env, o.tty), Cwd: working, User: id,
@@ -303,7 +314,70 @@ func containerSpec(c v1.Config, o runOptions, archive string) (*specs.Spec, erro
 			MaskedPaths:   []string{"/proc/kcore", "/proc/keys", "/proc/timer_list"},
 			ReadonlyPaths: []string{"/proc/sys", "/proc/sysrq-trigger"},
 		},
-	}, nil
+	}
+	tmpfs := o.tmpfs
+	if o.readOnly {
+		// Docker mounts a volume at each of the image's, which a read-only
+		// root leaves writable. Here it is a copy in memory.
+		mounted := mountTargets(o)
+		for _, target := range slices.Sorted(maps.Keys(c.Volumes)) {
+			if target = path.Clean(target); path.IsAbs(target) && target != "/" && !slices.Contains(mounted, target) {
+				tmpfs = append(tmpfs, writableCopy(target))
+			}
+		}
+	}
+	for _, t := range tmpfs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: t.target, Type: "tmpfs", Source: "tmpfs", Options: tmpfsOptions(t.options)})
+	}
+	if o.init {
+		// The guest's tini is static, so it runs in any image.
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: initPath, Type: "bind", Source: "/sbin/tini-static", Options: []string{"bind", "ro", "nosuid", "nodev"}})
+	}
+	return spec, nil
+}
+
+// tmpfsOptions adds to the options of a tmpfs those of Docker, nosuid, nodev
+// and noexec, unless they ask for suid, dev or exec. crun does not let a later
+// option undo an earlier one.
+func tmpfsOptions(given []string) []string {
+	var options []string
+	for _, flag := range []string{"suid", "dev", "exec"} {
+		if !slices.Contains(given, flag) {
+			options = append(options, "no"+flag)
+		}
+	}
+	for _, option := range given {
+		if option != "suid" && option != "dev" && option != "exec" {
+			options = append(options, option)
+		}
+	}
+	return options
+}
+
+// initPath is where run --init puts the init process in the container. The
+// container's /dev is a file system of its own, so that the mount point is
+// never made in a directory that the user mounts.
+const initPath = "/dev/timmy-init"
+
+// writableCopy is a tmpfs at target that starts with the files of the image
+// there, as an anonymous volume of Docker does.
+func writableCopy(target string) tmpfsMount {
+	return tmpfsMount{target: target, options: []string{"exec", "tmpcopyup"}}
+}
+
+// mountTargets returns where the user's mounts go in the container.
+func mountTargets(o runOptions) []string {
+	var targets []string
+	for _, v := range o.volumes {
+		targets = append(targets, v.target)
+	}
+	for _, t := range o.tmpfs {
+		targets = append(targets, t.target)
+	}
+	for _, f := range o.files {
+		targets = append(targets, f.target)
+	}
+	return targets
 }
 
 type guestServices struct {
@@ -312,7 +386,8 @@ type guestServices struct {
 	network *roomette.Network
 	pending []<-chan error
 	shares  []*share.Share
-	started func() // Called when the guest reports the container's process.
+	volumes []*flock.Flock // The locks of the named volumes, shared with other containers.
+	started func()         // Called when the guest reports the container's process.
 
 	// The status connection also carries a stop request to the guest, from
 	// when the container's process exists until it has exited.
@@ -375,6 +450,9 @@ func (s *guestServices) close() {
 	for _, share := range s.shares {
 		share.Close()
 	}
+	for _, lock := range s.volumes {
+		lock.Close()
+	}
 }
 
 // Each gateway listener accepts once, during guest setup, before crun starts.
@@ -427,10 +505,16 @@ func mountFiles(files []containerFile, init map[string][]byte, spec *specs.Spec,
 	}
 }
 
-func (services *guestServices) mountVolumes(state string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
+func (services *guestServices) mountVolumes(state, archive string, volumes []volume, spec *specs.Spec, setup *strings.Builder) error {
 	for i, v := range volumes {
 		source := v.source
 		if v.named {
+			// Keep it from being deleted while the container runs.
+			lock, err := useVolume(services.ctx, filepath.Join(state, "volumes"), v.source)
+			if err != nil {
+				return err
+			}
+			services.volumes = append(services.volumes, lock)
 			source = filepath.Join(state, "volumes", source)
 		}
 		if _, err := os.Stat(source); os.IsNotExist(err) {
@@ -443,6 +527,11 @@ func (services *guestServices) mountVolumes(state string, volumes []volume, spec
 			return err
 		}
 		services.shares = append(services.shares, s)
+		if v.named && !v.nocopy {
+			if err := fillVolume(services.ctx, filepath.Join(state, "volumes"), v.source, archive, v.target, s.Own); err != nil {
+				return fmt.Errorf("fill volume %s: %w", v.source, err)
+			}
+		}
 		port, _, err := services.start(s.Serve)
 		if err != nil {
 			return err
